@@ -31,6 +31,7 @@ final class AudioRecorder {
     private var writing = false
     private var levelValue: Float = 0
     private var levelTime: Double = 0
+    private var channelIndex = 0
     private(set) var tapInstalled = false
 
     // Write-queue confined.
@@ -48,6 +49,16 @@ final class AudioRecorder {
         lock.sync {
             let age = Float(max(0, hostNowSeconds() - levelTime))
             return max(0, levelValue - age * 1.5)
+        }
+    }
+
+    /// The input channel (0-based) that is recorded and metered. Clamped to the channels the input has,
+    /// so 0 is always safe. Safe to set from any thread.
+    var inputChannel: Int {
+        get { lock.sync { channelIndex } }
+        set {
+            let v = max(0, newValue)
+            lock.sync { channelIndex = v }
         }
     }
 
@@ -74,23 +85,16 @@ final class AudioRecorder {
         let n = Int(buffer.frameLength)
         let channels = Int(buffer.format.channelCount)
         if n == 0 || channels == 0 { return }
+        // Record one channel of a multi-input interface (summing would mix unrelated inputs).
+        let wanted: Int = lock.sync { channelIndex }
+        let ch = min(max(0, wanted), channels - 1)
         var mono = [Float](repeating: 0, count: n)
         var peak: Float = 0
-        if channels == 1 {
-            for i in 0..<n {
-                let v = data[0][i]
-                mono[i] = v
-                peak = max(peak, abs(v))
-            }
-        } else {
-            let scale = 1.0 / Float(channels)
-            for i in 0..<n {
-                var sum: Float = 0
-                for c in 0..<channels { sum += data[c][i] }
-                let v = sum * scale
-                mono[i] = v
-                peak = max(peak, abs(v))
-            }
+        let src = data[ch]
+        for i in 0..<n {
+            let v = src[i]
+            mono[i] = v
+            peak = max(peak, abs(v))
         }
         let now = hostNowSeconds()
         let isWriting: Bool = lock.sync {
@@ -123,7 +127,12 @@ final class AudioRecorder {
                 framesWritten += Int64(samples.count)
             } else {
                 guard let inFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false) else { return }
-                if converters[rate] == nil { converters[rate] = AVAudioConverter(from: inFormat, to: outFormat) }
+                if converters[rate] == nil, let made = AVAudioConverter(from: inFormat, to: outFormat) {
+                    // Normal priming: the output is time-aligned with the input (no added delay);
+                    // the converter's last few frames come out when it is flushed in endWriting.
+                    made.primeMethod = .normal
+                    converters[rate] = made
+                }
                 guard let converter = converters[rate],
                       let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(samples.count)),
                       let inCh = inBuf.floatChannelData else { return }
@@ -178,11 +187,42 @@ final class AudioRecorder {
         lock.sync { writing = true }
     }
 
+    /// Writes what is still inside the sample rate converter (write queue). Resets it for the next take.
+    private func flushConverters(into file: AVAudioFile) {
+        guard let outFormat = outFormat else { return }
+        for (_, converter) in converters {
+            guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 4096) else { continue }
+            var rounds = 0
+            while rounds < 16 {
+                rounds += 1
+                out.frameLength = 0
+                var convError: NSError?
+                let status = converter.convert(to: out, error: &convError) { _, outStatus in
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                if out.frameLength > 0 {
+                    do {
+                        try file.write(from: out)
+                        framesWritten += Int64(out.frameLength)
+                    } catch {
+                        writeFailure = ErrorCenter.describe(error)
+                        break
+                    }
+                }
+                if status != .haveData { break }
+            }
+            converter.reset()
+        }
+        converters.removeAll()
+    }
+
     /// Stops writing, closes the file and returns what was recorded (on the main thread).
+    /// The completion is always called, so a take is never lost silently.
     func endWriting(completion: @escaping (RecordedAudio?, String?) -> Void) {
         lock.sync { writing = false }
-        writeQueue.async { [weak self] in
-            guard let self = self else { return }
+        writeQueue.async {
+            if let f = self.file { self.flushConverters(into: f) } else { self.converters.removeAll() }
             let url = self.fileURL
             let first = self.firstHost
             let frames = self.framesWritten

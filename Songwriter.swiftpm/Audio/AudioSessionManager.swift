@@ -8,6 +8,8 @@ final class AudioSessionManager: NSObject {
     var onInterruptionBegan: (() -> Void)?
     var onInterruptionEnded: (() -> Void)?
     var onRouteChanged: (() -> Void)?
+    /// The media services were reset: every audio object must be created again.
+    var onMediaServicesReset: (() -> Void)?
 
     private var observing = false
 
@@ -69,9 +71,9 @@ final class AudioSessionManager: NSObject {
 
     @objc private func mediaReset(_ note: Notification) {
         DispatchQueue.main.async {
-            ErrorCenter.post("The audio system was reset. Press play to continue.", warning: true)
+            ErrorCenter.post("The audio system was reset, so playback stopped. Press play to continue.", warning: true)
             do { try self.activate() } catch { ErrorCenter.report(error, while: "restart audio") }
-            self.onRouteChanged?()
+            self.onMediaServicesReset?()
         }
     }
 
@@ -97,6 +99,12 @@ final class AudioSessionManager: NSObject {
     }
 
     var ioBufferDuration: Double { AVAudioSession.sharedInstance().ioBufferDuration }
+
+    /// The input (capture) part of the latency, in seconds.
+    var inputLatency: Double { max(0, AVAudioSession.sharedInstance().inputLatency) }
+
+    /// Number of input channels of the current route (for example 2 on a two-input interface).
+    var inputChannelCount: Int { max(0, AVAudioSession.sharedInstance().inputNumberOfChannels) }
 
     /// The latency used to shift recordings, honouring the user's override.
     func effectiveLatency(overrideMs: Double?) -> Double {

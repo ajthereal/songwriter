@@ -66,6 +66,8 @@ final class AppSettings: ObservableObject {
     @Published var defaultSnap: SnapMode { didSet { defaults.set(defaultSnap.rawValue, forKey: "defaultSnap") } }
     @Published var softwareMonitoring: Bool { didSet { defaults.set(softwareMonitoring, forKey: "softwareMonitoring") } }
     @Published var clickOn: Bool { didSet { defaults.set(clickOn, forKey: "clickOn") } }
+    /// Input channel recorded from a multi-input interface, 0-based (0 = input 1). Clamped to what the input has.
+    @Published var inputChannel: Int { didSet { defaults.set(inputChannel, forKey: "inputChannel") } }
 
     var bluetoothWarningShown: Bool {
         get { defaults.bool(forKey: "bluetoothWarningShown") }
@@ -84,5 +86,6 @@ final class AppSettings: ObservableObject {
         defaultSnap = SnapMode(rawValue: defaults.string(forKey: "defaultSnap") ?? "") ?? .beat
         softwareMonitoring = defaults.bool(forKey: "softwareMonitoring")
         clickOn = defaults.object(forKey: "clickOn") != nil ? defaults.bool(forKey: "clickOn") : true
+        inputChannel = max(0, defaults.integer(forKey: "inputChannel"))
     }
 }

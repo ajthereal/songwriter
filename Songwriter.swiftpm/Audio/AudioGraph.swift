@@ -10,6 +10,9 @@ final class TrackNodes {
     let player: AVAudioPlayerNode?
     let eq: AVAudioUnitEQ?
     let comp: AVAudioUnitEffect?
+    /// The sampler's MIDI scheduling block, fetched once before the node is attached (Apple asks hosts
+    /// to fetch it before render resources are allocated). Nil for audio tracks.
+    let midiBlock: AUScheduleMIDIEventBlock?
     let mixer = AVAudioMixerNode()
     var loadedInstrument: InstrumentKind?
     var busIndex: Int = 0
@@ -19,12 +22,15 @@ final class TrackNodes {
         kind = track.kind
         instrument = track.instrument
         if track.kind == .instrument {
-            sampler = AVAudioUnitSampler()
+            let s = AVAudioUnitSampler()
+            sampler = s
+            midiBlock = s.auAudioUnit.scheduleMIDIEventBlock
             player = nil
             eq = nil
             comp = nil
         } else {
             sampler = nil
+            midiBlock = nil
             player = AVAudioPlayerNode()
             let e = AVAudioUnitEQ(numberOfBands: 2)
             e.bands[0].filterType = .highPass
@@ -86,8 +92,11 @@ final class AudioGraph {
                                              componentManufacturer: kAudioUnitManufacturer_Apple,
                                              componentFlags: 0, componentFlagsMask: 0)
         limiter = AVAudioUnitEffect(audioComponentDescription: desc)
-        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.005, 0)
-        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.05, 0)
+        // Apple's PeakLimiter holds sample peaks at 0 dBFS (it has no ceiling setting and is not a true-peak
+        // limiter). Unity pre-gain with Apple's default attack (12 ms) and decay (24 ms) keeps it a gentle
+        // safety net. The live engine trims about 1 dB after it; bounces get their own true-peak limiter.
+        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.012, 0)
+        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.024, 0)
         AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, 0, 0)
         reverb.loadFactoryPreset(.mediumHall)
         reverb.wetDryMix = 100
@@ -101,6 +110,7 @@ final class AudioGraph {
 
     func sampler(for id: UUID) -> AVAudioUnitSampler? { nodes[id]?.sampler }
     func player(for id: UUID) -> AVAudioPlayerNode? { nodes[id]?.player }
+    func midiBlock(for id: UUID) -> AUScheduleMIDIEventBlock? { nodes[id]?.midiBlock }
 
     private func attachFixedNodes() {
         guard !fixedAttached else { return }

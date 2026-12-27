@@ -7,6 +7,7 @@ final class AppState: ObservableObject {
     @Published var loading = false
 
     private let store = ProjectStore.shared
+    private var pendingOpen: UUID?
 
     init() {
         FontRegistrar.registerAll()
@@ -15,7 +16,11 @@ final class AppState: ObservableObject {
         } catch {
             ErrorCenter.report(error, while: "set up audio")
         }
-        AudioSessionManager.shared.onInterruptionBegan = { [weak self] in self?.session?.interrupted() }
+        let audio = AudioSessionManager.shared
+        audio.onInterruptionBegan = { [weak self] in self?.session?.interrupted() }
+        audio.onInterruptionEnded = { [weak self] in self?.session?.interruptionEnded() }
+        audio.onRouteChanged = { [weak self] in self?.session?.audioRouteChanged() }
+        audio.onMediaServicesReset = { [weak self] in self?.session?.audioSystemWasReset() }
         do {
             _ = try store.seedIfEmpty()
         } catch {
@@ -33,9 +38,30 @@ final class AppState: ObservableObject {
     }
 
     func open(_ id: UUID) {
+        if loading {
+            // The previous song is still closing (a take may be being written): open this one right after.
+            pendingOpen = id
+            return
+        }
+        guard let current = session else {
+            load(id)
+            return
+        }
+        // Closing waits until a running take is written and saved, then the new song opens.
+        session = nil
+        loading = true
+        current.close { [weak self] in
+            guard let self = self else { return }
+            self.loading = false
+            let target = self.pendingOpen ?? id
+            self.pendingOpen = nil
+            self.load(target)
+        }
+    }
+
+    private func load(_ id: UUID) {
         do {
             let song = try store.load(id)
-            session?.close()
             session = ProjectSession(song: song)
         } catch {
             ErrorCenter.report(error, while: "open the project")
@@ -43,9 +69,21 @@ final class AppState: ObservableObject {
     }
 
     func closeProject() {
-        session?.close()
+        guard let current = session else {
+            refresh()
+            return
+        }
         session = nil
-        refresh()
+        loading = true
+        current.close { [weak self] in
+            guard let self = self else { return }
+            self.loading = false
+            self.refresh()
+            if let target = self.pendingOpen {
+                self.pendingOpen = nil
+                self.load(target)
+            }
+        }
     }
 
     func create() {

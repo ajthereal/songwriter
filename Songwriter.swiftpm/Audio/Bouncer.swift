@@ -7,19 +7,47 @@ struct BounceReport {
     var truePeakDB: Double
     var gainDB: Double
     var seconds: Double
-}
+    /// True when the mix was so quiet that the normalisation gain reached its limit, so it ends up below the target.
+    var gainCapped: Bool = false
 
-struct RenderedAudio {
-    var channels: [[Float]]
-    var sampleRate: Double
-    var frames: Int { channels.first?.count ?? 0 }
+    /// One or two plain English sentences for the bounce sheet.
+    var summary: String {
+        var text = String(format: "Loudness %.1f LUFS (was %.1f before normalising), true peak %.1f dB, length %.0f s.",
+                          lufsAfter, lufsBefore, truePeakDB, seconds)
+        if gainCapped {
+            text += String(format: " The mix is very quiet, so it was raised by the maximum of %.0f dB and is quieter than %.0f LUFS. Turn up the tracks if you want it louder.",
+                           Bouncer.maxGainDB, Bouncer.targetLUFS)
+        }
+        return text
+    }
 }
 
 /// Offline rendering (manual rendering mode on a separate engine), loudness normalisation and file writing.
+///
+/// Memory: nothing here holds the whole song. The mix is rendered in blocks to a temporary 32-bit float CAF file
+/// while a streaming BS.1770 meter measures it (pass 1). Pass 2 reads the temporary file in chunks, applies the
+/// normalisation gain, runs a streaming true-peak limiter and writes the WAV and/or M4A chunk by chunk.
+///
+/// Order of processing for the mix: render (master limiter of the live graph bypassed) -> measure loudness ->
+/// gain (capped at +12 dB) -> true-peak limiter (-1 dBTP for WAV, -1.5 dBTP for M4A because AAC can overshoot).
+///
+/// Stems: each stem is rendered with the same graph but only its own track, with the master limiter bypassed and no
+/// normalisation. The track's own reverb send stays in its stem (audio tracks with the vocal chain feed the shared
+/// reverb), so the stems added together come out close to the mix before normalisation. Stems are written as 32-bit
+/// float WAV so that a loud track can go above 0 dBFS without clipping.
 enum Bouncer {
     static let sampleRate: Double = 48000
     static let targetLUFS: Double = -14.0
+    /// True-peak ceiling for the WAV mix.
     static let ceilingDB: Double = -1.0
+    /// True-peak ceiling for the M4A mix: AAC encoding can overshoot, so leave half a dB more headroom.
+    static let m4aCeilingDB: Double = -1.5
+    /// Largest normalisation boost, so a quiet sparse demo is not slammed into the limiter.
+    static let maxGainDB: Double = 12.0
+    static let minGainDB: Double = -40.0
+
+    private static let renderBlock = 4096
+    private static let ioChunk = 8192
 
     private struct OfflineEvent {
         var frame: Int
@@ -29,9 +57,109 @@ enum Bouncer {
         var sampler: AVAudioUnitSampler?
     }
 
-    /// Renders the song (or a single track for stems) to stereo float arrays without touching the live engine.
-    static func render(song songIn: Song, audioDir: URL, only trackID: UUID?,
-                       progress: @escaping (Double) -> Void, isCancelled: @escaping () -> Bool) throws -> RenderedAudio {
+    private struct RenderStats {
+        var totalFrames: Int
+        var songFrames: Int
+        /// Last frame with audible output, or -1.
+        var lastSoundFrame: Int
+    }
+
+    // MARK: Public API
+
+    /// Renders, normalises and writes the song mix. Pass nil for a format that is not wanted.
+    static func bounceMix(song: Song, audioDir: URL, wavURL: URL?, m4aURL: URL?,
+                          progress: (String, Double) -> Void, isCancelled: () -> Bool) throws -> BounceReport {
+        guard wavURL != nil || m4aURL != nil else {
+            throw AppMessage("Choose WAV or M4A to bounce the mix.")
+        }
+        let fm = FileManager.default
+        let tempURL = fm.temporaryDirectory.appendingPathComponent("Songwriter bounce \(UUID().uuidString).caf")
+        defer { try? fm.removeItem(at: tempURL) }
+        do {
+            // Pass 1: render to the temporary file and measure loudness.
+            var meter: LoudnessMeter? = LoudnessMeter(channelCount: 2, sampleRate: sampleRate)
+            let stats = try renderToFile(song: song, audioDir: audioDir, only: nil, url: tempURL,
+                                         settings: floatSettings(), what: "the temporary mix file",
+                                         meter: &meter,
+                                         progress: { p in progress("Rendering the mix", p * 0.75) },
+                                         isCancelled: isCancelled)
+            guard let before = meter?.integratedLUFS else {
+                throw AppMessage("The mix is silent or too short to measure loudness. Add some notes or a recording and try again.")
+            }
+            let rawGain = targetLUFS - before
+            let gainDB = max(minGainDB, min(maxGainDB, rawGain))
+            let capped = rawGain > maxGainDB + 0.05
+
+            // Trim trailing silence, but never cut the song itself.
+            let keep = min(stats.totalFrames, max(stats.songFrames, stats.lastSoundFrame + Int(0.25 * sampleRate)))
+
+            // Pass 2: gain, limiter, final files.
+            progress("Writing the mix", 0.76)
+            let result = try writeNormalised(from: tempURL, frames: keep, gain: Float(Loudness.linear(fromDB: gainDB)),
+                                             wavURL: wavURL, m4aURL: m4aURL,
+                                             progress: { p in progress("Writing the mix", 0.76 + p * 0.24) },
+                                             isCancelled: isCancelled)
+            if let u = wavURL { try verifyReadable(u, what: "WAV file") }
+            if let u = m4aURL { try verifyReadable(u, what: "M4A file") }
+            progress("Writing the mix", 1.0)
+            return BounceReport(lufsBefore: before, lufsAfter: result.lufs ?? (before + gainDB),
+                                truePeakDB: result.truePeakDB, gainDB: gainDB,
+                                seconds: Double(keep) / sampleRate, gainCapped: capped)
+        } catch {
+            if let u = wavURL { try? fm.removeItem(at: u) }
+            if let u = m4aURL { try? fm.removeItem(at: u) }
+            throw error
+        }
+    }
+
+    /// Renders one track as a stem (32-bit float WAV, full length from bar 1, no normalising, master limiter bypassed).
+    static func bounceStem(song: Song, audioDir: URL, trackID: UUID, to url: URL,
+                           progress: (Double) -> Void, isCancelled: () -> Bool) throws {
+        var meter: LoudnessMeter? = nil
+        do {
+            _ = try renderToFile(song: song, audioDir: audioDir, only: trackID, url: url,
+                                 settings: floatSettings(), what: "the stem file",
+                                 meter: &meter, progress: progress, isCancelled: isCancelled)
+            try verifyReadable(url, what: "stem file")
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+
+    // MARK: Pass 1
+
+    /// Renders into a new file at `url` and feeds `meter` (when not nil). The writer is closed when this returns.
+    private static func renderToFile(song: Song, audioDir: URL, only trackID: UUID?, url: URL,
+                                     settings: [String: Any], what: String,
+                                     meter: inout LoudnessMeter?,
+                                     progress: (Double) -> Void, isCancelled: () -> Bool) throws -> RenderStats {
+        let writer = try makeWriter(url: url, settings: settings, what: what)
+        guard let staging = AVAudioPCMBuffer(pcmFormat: writer.processingFormat,
+                                             frameCapacity: AVAudioFrameCount(renderBlock)) else {
+            throw AppMessage("Could not allocate the file writer.")
+        }
+        var localMeter = meter
+        let stats = try renderOffline(song: song, audioDir: audioDir, only: trackID, progress: progress,
+                                      isCancelled: isCancelled) { buf in
+            Bouncer.copy(buf, into: staging)
+            do {
+                try writer.write(from: staging)
+            } catch {
+                throw AppMessage("Could not write \(what). There may not be enough free space on this device. \(ErrorCenter.describe(error))")
+            }
+            if localMeter != nil, let ptrs = Bouncer.readPointers(staging) {
+                localMeter?.process(ptrs, frameCount: Int(staging.frameLength))
+            }
+        }
+        meter = localMeter
+        return stats
+    }
+
+    /// Renders the song (or a single track for stems) block by block and hands each block to `sink`.
+    private static func renderOffline(song songIn: Song, audioDir: URL, only trackID: UUID?,
+                                      progress: (Double) -> Void, isCancelled: () -> Bool,
+                                      sink: (AVAudioPCMBuffer) throws -> Void) throws -> RenderStats {
         var song = songIn
         if trackID != nil {
             song.tracks = song.tracks.map { t in
@@ -53,17 +181,23 @@ enum Bouncer {
         let graph = AudioGraph(engine: engine, sampleRate: sr)
         graph.soundFontURL = ResourceLocator.soundFontURL
         let renderFormat = graph.stereo
-        try engine.enableManualRenderingMode(.offline, format: renderFormat, maximumFrameCount: 4096)
+        try engine.enableManualRenderingMode(.offline, format: renderFormat,
+                                             maximumFrameCount: AVAudioFrameCount(renderBlock))
         graph.configure(song: song, only: trackID)
         for issue in graph.takeIssues() { ErrorCenter.post(issue, warning: true) }
+        // The live graph's master peak limiter would act before normalisation; our own limiter runs afterwards.
+        // This engine is private to the bounce, so nothing needs restoring.
+        graph.limiter.bypass = true
 
-        // Audio tracks: compose each track's regions into one buffer scheduled at sample zero.
-        var audioBuffers: [(AVAudioPlayerNode, AVAudioPCMBuffer)] = []
+        // Audio tracks: schedule each region straight from its file (no full-length buffers).
+        var players: [AVAudioPlayerNode] = []
         for t in song.tracks where t.kind == .audio && (trackID == nil || t.id == trackID) {
             guard AudioGraph.isAudible(t, in: song), let player = graph.player(for: t.id) else { continue }
-            var samples = [Float](repeating: 0, count: totalFrames)
-            var any = false
-            for r in t.regions where r.kind == .audio {
+            let regions = t.regions
+                .filter { $0.kind == .audio && $0.activeTakeValue != nil }
+                .sorted { $0.startBeat < $1.startBeat }
+            var scheduled = false
+            for (ri, r) in regions.enumerated() {
                 guard let take = r.activeTakeValue else { continue }
                 let url = audioDir.appendingPathComponent(take.fileName)
                 let file: AVAudioFile
@@ -73,38 +207,37 @@ enum Bouncer {
                     ErrorCenter.post("The take \(take.fileName) could not be read, so it is missing from the bounce. \(ErrorCenter.describe(error))")
                     continue
                 }
-                let fsr = file.processingFormat.sampleRate
-                if abs(fsr - sr) > 0.5 {
-                    ErrorCenter.post("The take \(take.fileName) has an unsupported sample rate and is missing from the bounce.")
+                let fmt = file.processingFormat
+                if fmt.channelCount != 1 || abs(fmt.sampleRate - sr) > 0.5 {
+                    ErrorCenter.post("The take \(take.fileName) has an unsupported audio format and is missing from the bounce.")
                     continue
                 }
-                let startInFile = AVAudioFramePosition(((take.offset + r.audioOffset) * fsr).rounded())
-                let regionFrames = Int((r.lengthBeats * spb * sr).rounded())
-                let placeAt = Int((r.startBeat * spb * sr).rounded())
-                var readStart = startInFile
-                var dest = placeAt
-                var count = regionFrames
+                var placeAt = Int((r.startBeat * spb * sr).rounded())
+                var endAt = Int(((r.startBeat + r.lengthBeats) * spb * sr).rounded())
+                // Where regions overlap on one track, the later region takes over (a player plays one thing at a time).
+                if ri + 1 < regions.count {
+                    endAt = min(endAt, Int((regions[ri + 1].startBeat * spb * sr).rounded()))
+                }
+                endAt = min(endAt, totalFrames)
+                var readStart = Int(((take.offset + r.audioOffset) * fmt.sampleRate).rounded())
                 if readStart < 0 {
-                    dest += Int(-readStart)
-                    count += Int(readStart)
+                    // The take starts later than the region: delay the start.
+                    placeAt -= readStart
                     readStart = 0
                 }
-                count = min(count, Int(max(0, file.length - readStart)), totalFrames - dest)
-                if count <= 0 || dest < 0 { continue }
-                guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(count)) else { continue }
-                file.framePosition = readStart
-                try file.read(into: buf, frameCount: AVAudioFrameCount(count))
-                guard let ch = buf.floatChannelData else { continue }
-                let n = Int(buf.frameLength)
-                for i in 0..<n { samples[dest + i] += ch[0][i] }
-                any = true
+                if placeAt < 0 {
+                    readStart -= placeAt
+                    placeAt = 0
+                }
+                let count = min(endAt - placeAt, Int(file.length) - readStart)
+                if count <= 0 { continue }
+                player.scheduleSegment(file, startingFrame: AVAudioFramePosition(readStart),
+                                       frameCount: AVAudioFrameCount(count),
+                                       at: AVAudioTime(sampleTime: AVAudioFramePosition(placeAt), atRate: sr),
+                                       completionHandler: nil)
+                scheduled = true
             }
-            if any, let pcm = AVAudioPCMBuffer(pcmFormat: graph.mono, frameCapacity: AVAudioFrameCount(totalFrames)),
-               let ch = pcm.floatChannelData {
-                for i in 0..<totalFrames { ch[0][i] = samples[i] }
-                pcm.frameLength = AVAudioFrameCount(totalFrames)
-                audioBuffers.append((player, pcm))
-            }
+            if scheduled { players.append(player) }
         }
 
         // MIDI events.
@@ -131,27 +264,23 @@ enum Bouncer {
 
         engine.prepare()
         try engine.start()
-        for (player, buf) in audioBuffers {
-            player.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
-            player.play()
-        }
+        defer { engine.stop() }
+        for player in players { player.play() }
 
-        let block = 128
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: AVAudioFrameCount(block)) else {
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat,
+                                            frameCapacity: AVAudioFrameCount(renderBlock)) else {
             throw AppMessage("Could not allocate the render buffer.")
         }
-        var left = [Float](repeating: 0, count: totalFrames)
-        var right = [Float](repeating: 0, count: totalFrames)
         var frame = 0
         var idx = 0
         var stalls = 0
         var lastReport = 0
+        var lastSound = -1
         while frame < totalFrames {
-            if isCancelled() {
-                engine.stop()
-                throw AppMessage("The bounce was cancelled.")
-            }
-            while idx < events.count && events[idx].frame < frame + block {
+            if isCancelled() { throw AppMessage("The bounce was cancelled.") }
+            // Events are sent right before the render call that starts exactly on their frame, so they sound
+            // sample-accurately: each render call is split at the next event's frame.
+            while idx < events.count && events[idx].frame <= frame {
                 let e = events[idx]
                 switch e.order {
                 case 3: e.sampler?.startNote(e.pitch, withVelocity: e.vel, onChannel: 0)
@@ -161,18 +290,33 @@ enum Bouncer {
                 }
                 idx += 1
             }
-            let n = AVAudioFrameCount(min(block, totalFrames - frame))
-            let status = try engine.renderOffline(n, to: outBuf)
+            var n = min(renderBlock, totalFrames - frame)
+            if idx < events.count { n = min(n, events[idx].frame - frame) }
+            n = max(1, n)
+            let status = try engine.renderOffline(AVAudioFrameCount(n), to: outBuf)
             switch status {
             case .success:
+                let got = Int(outBuf.frameLength)
+                if got == 0 {
+                    stalls += 1
+                    if stalls > 2000 { throw AppMessage("The renderer stalled. Try bouncing again.") }
+                    continue
+                }
                 stalls = 0
                 guard let ch = outBuf.floatChannelData else { throw AppMessage("The renderer returned no audio.") }
-                let got = Int(outBuf.frameLength)
                 let chans = Int(outBuf.format.channelCount)
-                for i in 0..<got {
-                    left[frame + i] = ch[0][i]
-                    right[frame + i] = chans > 1 ? ch[1][i] : ch[0][i]
+                for c in 0..<chans {
+                    let p = ch[c]
+                    var i = got - 1
+                    while i >= 0 && frame + i > lastSound {
+                        if abs(p[i]) >= 1e-4 {
+                            lastSound = frame + i
+                            break
+                        }
+                        i -= 1
+                    }
                 }
+                try sink(outBuf)
                 frame += got
             case .cannotDoInCurrentContext, .insufficientDataFromInputNode:
                 stalls += 1
@@ -188,87 +332,185 @@ enum Bouncer {
                 progress(Double(frame) / Double(totalFrames))
             }
         }
-        engine.stop()
-
-        // Trim trailing silence, but never cut the song itself.
-        let songFrames = Int(songSeconds * sr)
-        var last = totalFrames - 1
-        while last > songFrames && abs(left[last]) < 1e-4 && abs(right[last]) < 1e-4 { last -= 1 }
-        let keep = min(totalFrames, max(songFrames, last + Int(0.25 * sr)))
-        if keep < totalFrames {
-            left.removeLast(totalFrames - keep)
-            right.removeLast(totalFrames - keep)
-        }
         progress(1.0)
-        return RenderedAudio(channels: [left, right], sampleRate: sr)
+        return RenderStats(totalFrames: totalFrames, songFrames: Int(songSeconds * sr), lastSoundFrame: lastSound)
     }
 
-    /// Normalises to about -14 LUFS integrated, then limits to -1 dBTP.
-    static func normalise(_ audio: RenderedAudio) throws -> (RenderedAudio, BounceReport) {
-        guard let before = Loudness.integratedLUFS(channels: audio.channels, sampleRate: audio.sampleRate) else {
-            throw AppMessage("The mix is silent or too short to measure loudness. Add some notes or a recording and try again.")
-        }
-        var gainDB = targetLUFS - before
-        gainDB = max(-40, min(40, gainDB))
-        let gain = Float(Loudness.linear(fromDB: gainDB))
-        var chans = audio.channels
-        for c in 0..<chans.count {
-            for i in 0..<chans[c].count { chans[c][i] *= gain }
-        }
-        Loudness.limit(channels: &chans, ceilingDB: ceilingDB, sampleRate: audio.sampleRate)
-        let after = Loudness.integratedLUFS(channels: chans, sampleRate: audio.sampleRate) ?? before
-        let tp = Loudness.dB(fromLinear: Double(Loudness.truePeak(channels: chans)))
-        let report = BounceReport(lufsBefore: before, lufsAfter: after, truePeakDB: tp, gainDB: gainDB,
-                                  seconds: Double(audio.frames) / audio.sampleRate)
-        return (RenderedAudio(channels: chans, sampleRate: audio.sampleRate), report)
-    }
+    // MARK: Pass 2
 
-    // MARK: File writing
-
-    private static func writeFile(_ audio: RenderedAudio, to url: URL, settings: [String: Any]) throws {
-        try? FileManager.default.removeItem(at: url)
-        let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-        let format = file.processingFormat
-        let chunk = 8192
-        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(chunk)),
-              let ch = buf.floatChannelData else {
-            throw AppMessage("Could not allocate the file writer.")
+    /// Reads the temporary render in chunks, applies gain and the true-peak limiter, writes the final files.
+    /// Returns the loudness and true peak of the WAV output (or the M4A output when there is no WAV).
+    private static func writeNormalised(from tempURL: URL, frames keep: Int, gain: Float,
+                                        wavURL: URL?, m4aURL: URL?,
+                                        progress: (Double) -> Void,
+                                        isCancelled: () -> Bool) throws -> (lufs: Double?, truePeakDB: Double) {
+        let reader: AVAudioFile
+        do {
+            reader = try AVAudioFile(forReading: tempURL)
+        } catch {
+            throw AppMessage("Could not read back the rendered mix. \(ErrorCenter.describe(error))")
         }
-        let channelCount = Int(format.channelCount)
-        var pos = 0
-        let total = audio.frames
-        while pos < total {
-            let n = min(chunk, total - pos)
-            for c in 0..<channelCount {
-                let src = audio.channels[min(c, audio.channels.count - 1)]
-                for i in 0..<n { ch[c][i] = src[pos + i] }
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: reader.processingFormat, frameCapacity: AVAudioFrameCount(ioChunk)) else {
+            throw AppMessage("Could not allocate the file reader.")
+        }
+
+        struct Output {
+            let file: AVAudioFile
+            let buffer: AVAudioPCMBuffer
+            let limiter: StreamingLimiter
+            let name: String
+        }
+        var outputs: [Output] = []
+        func addOutput(_ url: URL?, settings: [String: Any], ceiling: Double, name: String) throws {
+            guard let url = url else { return }
+            let file = try Bouncer.makeWriter(url: url, settings: settings, what: "the \(name)")
+            guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(Bouncer.ioChunk)) else {
+                throw AppMessage("Could not allocate the file writer.")
             }
-            buf.frameLength = AVAudioFrameCount(n)
-            try file.write(from: buf)
-            pos += n
+            let lim = StreamingLimiter(channelCount: Int(file.processingFormat.channelCount), sampleRate: Bouncer.sampleRate,
+                                       ceilingDB: ceiling, preGain: gain)
+            outputs.append(Output(file: file, buffer: buf, limiter: lim, name: name))
         }
+        try addOutput(wavURL, settings: wav24Settings(), ceiling: ceilingDB, name: "WAV file")
+        try addOutput(m4aURL, settings: m4aSettings(), ceiling: m4aCeilingDB, name: "M4A file")
+        guard !outputs.isEmpty else { throw AppMessage("Choose WAV or M4A to bounce the mix.") }
+
+        var meter = LoudnessMeter(channelCount: 2, sampleRate: sampleRate)
+        let peakMeter = TruePeakMeter(channelCount: 2)
+
+        func emit(_ o: Output, index: Int, frames: Int) throws {
+            guard frames > 0 else { return }
+            o.buffer.frameLength = AVAudioFrameCount(frames)
+            do {
+                try o.file.write(from: o.buffer)
+            } catch {
+                throw AppMessage("Could not write the \(o.name). There may not be enough free space on this device. \(ErrorCenter.describe(error))")
+            }
+            if index == 0, let ptrs = Bouncer.readPointers(o.buffer) {
+                meter.process(ptrs, frameCount: frames)
+                peakMeter.process(ptrs, frameCount: frames)
+            }
+        }
+
+        var pos = 0
+        var lastReport = 0
+        while pos < keep {
+            if isCancelled() { throw AppMessage("The bounce was cancelled.") }
+            let want = min(ioChunk, keep - pos)
+            do {
+                try reader.read(into: inBuf, frameCount: AVAudioFrameCount(want))
+            } catch {
+                throw AppMessage("Could not read back the rendered mix. \(ErrorCenter.describe(error))")
+            }
+            let got = Int(inBuf.frameLength)
+            if got == 0 { break }
+            guard let inPtrs = readPointers(inBuf) else { throw AppMessage("The rendered mix could not be read.") }
+            for (i, o) in outputs.enumerated() {
+                guard let outPtrs = writePointers(o.buffer) else { throw AppMessage("Could not allocate the file writer.") }
+                let made = o.limiter.process(inPtrs, frameCount: got, output: outPtrs)
+                try emit(o, index: i, frames: made)
+            }
+            pos += got
+            if pos - lastReport > Int(sampleRate) * 10 {
+                lastReport = pos
+                progress(Double(pos) / Double(max(1, keep)))
+            }
+        }
+        for (i, o) in outputs.enumerated() {
+            guard let outPtrs = writePointers(o.buffer) else { throw AppMessage("Could not allocate the file writer.") }
+            let made = o.limiter.finish(output: outPtrs)
+            try emit(o, index: i, frames: made)
+        }
+        peakMeter.finish()
+        progress(1.0)
+        return (meter.integratedLUFS, peakMeter.peakDB)
+        // The writers close (and the M4A is finalised) when `outputs` goes away at the end of this function.
     }
 
-    static func writeWAV24(_ audio: RenderedAudio, to url: URL) throws {
-        let settings: [String: Any] = [
+    // MARK: Helpers
+
+    private static func floatSettings() -> [String: Any] {
+        [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: audio.sampleRate,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+    }
+
+    private static func wav24Settings() -> [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
             AVNumberOfChannelsKey: 2,
             AVLinearPCMBitDepthKey: 24,
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false,
         ]
-        try writeFile(audio, to: url, settings: settings)
     }
 
-    static func writeM4A(_ audio: RenderedAudio, to url: URL) throws {
-        let settings: [String: Any] = [
+    private static func m4aSettings() -> [String: Any] {
+        [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: audio.sampleRate,
+            AVSampleRateKey: sampleRate,
             AVNumberOfChannelsKey: 2,
             AVEncoderBitRateKey: 256000,
         ]
-        try writeFile(audio, to: url, settings: settings)
+    }
+
+    private static func makeWriter(url: URL, settings: [String: Any], what: String) throws -> AVAudioFile {
+        try? FileManager.default.removeItem(at: url)
+        do {
+            return try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        } catch {
+            throw AppMessage("Could not create \(what). \(ErrorCenter.describe(error))")
+        }
+    }
+
+    /// Checks that a finished file can be opened and is not empty.
+    private static func verifyReadable(_ url: URL, what: String) throws {
+        do {
+            let f = try AVAudioFile(forReading: url)
+            if f.length <= 0 { throw AppMessage("The \(what) came out empty.") }
+        } catch let e as AppMessage {
+            throw AppMessage("\(e.text) Try bouncing again.")
+        } catch {
+            throw AppMessage("The \(what) was written but cannot be opened. Try bouncing again. \(ErrorCenter.describe(error))")
+        }
+    }
+
+    /// Copies a float buffer into another (same frame count, channels mapped, extra channels get channel 0).
+    private static func copy(_ src: AVAudioPCMBuffer, into dst: AVAudioPCMBuffer) {
+        let n = min(Int(src.frameLength), Int(dst.frameCapacity))
+        guard let s = src.floatChannelData, let d = dst.floatChannelData else {
+            dst.frameLength = 0
+            return
+        }
+        let sc = Int(src.format.channelCount)
+        let dc = Int(dst.format.channelCount)
+        for c in 0..<dc {
+            let from = s[min(c, sc - 1)]
+            let to = d[c]
+            for i in 0..<n { to[i] = from[i] }
+        }
+        dst.frameLength = AVAudioFrameCount(n)
+    }
+
+    private static func readPointers(_ buf: AVAudioPCMBuffer) -> [UnsafePointer<Float>]? {
+        guard let ch = buf.floatChannelData else { return nil }
+        let n = Int(buf.format.channelCount)
+        guard n > 0 else { return nil }
+        return (0..<n).map { UnsafePointer(ch[$0]) }
+    }
+
+    private static func writePointers(_ buf: AVAudioPCMBuffer) -> [UnsafeMutablePointer<Float>]? {
+        guard let ch = buf.floatChannelData else { return nil }
+        let n = Int(buf.format.channelCount)
+        guard n > 0 else { return nil }
+        return (0..<n).map { ch[$0] }
     }
 }

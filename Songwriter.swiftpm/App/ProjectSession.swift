@@ -34,18 +34,27 @@ final class MeterModel: ObservableObject {
     @Published var level: Float = 0
 }
 
+/// Thread-safe weak reference to the current engine, for MIDI callbacks on the CoreMIDI thread.
+private final class EngineRef {
+    private let lock = NSLock()
+    private weak var value: AudioEngine?
+    func set(_ e: AudioEngine?) { lock.sync { value = e } }
+    func get() -> AudioEngine? { lock.sync { value } }
+}
+
 /// Everything about the open project: the song, selection, transport, undo and autosave.
 final class ProjectSession: ObservableObject, Identifiable {
     let projectID: UUID
     var id: UUID { projectID }
     let store = ProjectStore.shared
     let settings = AppSettings.shared
-    let engine: AudioEngine
+    /// Replaced only when the media services were reset.
+    private(set) var engine: AudioEngine
     let meter = MeterModel()
 
     @Published var song: Song {
         didSet {
-            if song != oldValue { songDidChange() }
+            if song != oldValue { songDidChange(from: oldValue) }
         }
     }
     @Published var viewMode: ViewMode = .tracks
@@ -65,7 +74,9 @@ final class ProjectSession: ObservableObject, Identifiable {
     @Published var followPaused = false
     @Published var editorOpen = true
     @Published var armedTrackID: UUID?
-    @Published var cycleOn = false
+    @Published var cycleOn = false {
+        didSet { if cycleOn != oldValue { scheduleLoopUpdate() } }
+    }
     @Published var isPlaying = false
     @Published var isRecording = false
     @Published var playingBar = 0
@@ -81,15 +92,26 @@ final class ProjectSession: ObservableObject, Identifiable {
     @Published var recordStartBeat: Double = 0
 
     private var undoStack = UndoStack<Song>(limit: 100)
-    private var gestureOpen = false
+    /// The song as it was when the open gesture began (nil when no gesture is open).
+    private var gestureStart: Song?
+    /// Coalescing of continuous edits (sliders, typing): one undo step per burst with the same key.
+    private var coalesceKey: String?
+    private var coalesceTime = Date.distantPast
+    private static let coalesceWindow: TimeInterval = 1.0
+    private var tempoDragging = false
     private var engineUpdateItem: DispatchWorkItem?
+    private var loopUpdateItem: DispatchWorkItem?
+    /// Increases with every play / record / stop request. Stop results carrying an older number are stale:
+    /// they never change the transport state, but a take they carry is still committed.
+    private var transportGen = 0
+    private var closing = false
+    private var closeWaiters: [() -> Void] = []
+    private let engineRef = EngineRef()
     private let saveQueue = DispatchQueue(label: "com.ajthereal.songwriter.save", qos: .utility)
     private let saveSubject = PassthroughSubject<Void, Never>()
     private var cancellables = Set<AnyCancellable>()
     private var timer: Timer?
     private var lastLiveInstrumentTrack: UUID?
-    private var recordingTrackID: UUID?
-    private var pendingRewind = false
 
     init(song: Song) {
         self.song = song
@@ -102,9 +124,7 @@ final class ProjectSession: ObservableObject, Identifiable {
         selectedTrackID = song.tracks.first(where: { $0.kind == .instrument })?.id ?? song.tracks.first?.id
         lastLiveInstrumentTrack = song.tracks.first(where: { $0.kind == .instrument })?.id
 
-        engine.onStopped = { [weak self] result in self?.handleStopped(result) }
-        engine.update(song: song)
-        engine.setSoftwareMonitoring(settings.softwareMonitoring)
+        installEngine(engine)
         updateLiveTarget()
 
         saveSubject
@@ -114,11 +134,15 @@ final class ProjectSession: ObservableObject, Identifiable {
         settings.$softwareMonitoring
             .sink { [weak self] on in self?.engine.setSoftwareMonitoring(on) }
             .store(in: &cancellables)
+        settings.$inputChannel
+            .sink { [weak self] ch in self?.engine.setInputChannel(ch) }
+            .store(in: &cancellables)
 
         let midi = MIDIInput.shared
-        midi.onNoteOn = { [weak self] p, v in self?.engine.liveNoteOn(p, velocity: v) }
-        midi.onNoteOff = { [weak self] p in self?.engine.liveNoteOff(p) }
-        midi.onSustain = { [weak self] d in self?.engine.liveSustain(d) }
+        let ref = engineRef
+        midi.onNoteOn = { p, v, t in ref.get()?.liveNoteOn(p, velocity: v, hostTime: t) }
+        midi.onNoteOff = { p, t in ref.get()?.liveNoteOff(p, hostTime: t) }
+        midi.onSustain = { d, t in ref.get()?.liveSustain(d, hostTime: t) }
         midi.onSourcesChanged = { [weak self] n in self?.midiSourceCount = n }
         midi.start()
         midiSourceCount = midi.sourceCount
@@ -132,22 +156,88 @@ final class ProjectSession: ObservableObject, Identifiable {
 
     // MARK: - Lifecycle
 
-    func close() {
+    /// Closes the project. A take that is being recorded is stopped, written, committed and saved first;
+    /// `completion` runs on the main thread when everything is done.
+    func close(completion: (() -> Void)? = nil) {
+        if let c = completion { closeWaiters.append(c) }
+        if closing { return }
+        closing = true
         timer?.invalidate()
         timer = nil
-        if isPlaying { engine.stop() }
-        saveNow(synchronous: true)
-        engine.shutdown()
+        loopUpdateItem?.cancel()
+        engineUpdateItem?.cancel()
+        commitOpenGesture()
         let midi = MIDIInput.shared
         midi.onNoteOn = nil
         midi.onNoteOff = nil
         midi.onSustain = nil
         midi.onSourcesChanged = nil
+        engineRef.set(nil)
+        transportGen += 1
+        isPlaying = false
+        isRecording = false
+        engine.finishAll { result in
+            if let r = result, r.hasRecording { self.commitRecording(r) }
+            self.saveNow(synchronous: true)
+            self.engine.shutdown()
+            self.cancellables.removeAll()
+            let waiters = self.closeWaiters
+            self.closeWaiters = []
+            for w in waiters { w() }
+        }
     }
 
     func interrupted() {
-        if isPlaying { engine.stop() }
+        if isPlaying { stop() }
         saveNow(synchronous: true)
+    }
+
+    /// The interruption (call, other app) has ended: get the engine running again.
+    func interruptionEnded() {
+        guard !closing else { return }
+        engine.resumeAfterInterruption()
+    }
+
+    /// Headphones, a microphone or an interface were plugged in or out.
+    func audioRouteChanged() {
+        guard !closing else { return }
+        engine.audioRouteChanged()
+    }
+
+    /// The media services were reset: every audio object is invalid, so a fresh engine is built.
+    /// A take that was being recorded is committed with whatever was written.
+    func audioSystemWasReset() {
+        guard !closing else { return }
+        let old = engine
+        transportGen += 1
+        isPlaying = false
+        isRecording = false
+        playingBar = 0
+        engineRef.set(nil)
+        old.abandonAfterMediaReset { [weak self] result in
+            guard let self = self, !self.closing else { return }
+            if let r = result, r.hasRecording { self.commitRecording(r) }
+            self.installEngine(AudioEngine(projectAudioDir: self.audioDir))
+            if let t = self.armedTrack, t.kind == .audio {
+                self.engine.armInput(true) { [weak self] message in
+                    if let m = message {
+                        ErrorCenter.post(m)
+                        self?.armedTrackID = nil
+                    }
+                }
+            }
+        }
+    }
+
+    /// Connects an engine to this session and gives it the current song and settings.
+    private func installEngine(_ e: AudioEngine) {
+        engine = e
+        engineRef.set(e)
+        e.onStopped = { [weak self] result in self?.handleStopped(result) }
+        e.setInputChannel(settings.inputChannel)
+        e.update(song: song)
+        e.setSoftwareMonitoring(settings.softwareMonitoring)
+        e.setLiveTarget(trackID: lastLiveInstrumentTrack)
     }
 
     private func tickUI() {
@@ -217,17 +307,33 @@ final class ProjectSession: ObservableObject, Identifiable {
 
     // MARK: - Editing
 
-    private func songDidChange() {
+    private func songDidChange(from old: Song) {
+        if closing { return }
         saveSubject.send()
         scheduleEngineUpdate()
+        if song.cycleBeatRange != old.cycleBeatRange { scheduleLoopUpdate() }
     }
 
     private func scheduleEngineUpdate() {
         engineUpdateItem?.cancel()
+        if closing { return }
         let snapshot = song
         let item = DispatchWorkItem { [weak self] in self?.engine.update(song: snapshot) }
         engineUpdateItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: item)
+        // While the tempo slider is dragged the engine (and playback) follows only when the drag pauses or ends.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (tempoDragging ? 0.6 : 0.03), execute: item)
+    }
+
+    /// Tells a playing engine about the cycle (debounced so a cycle drag does not restart playback each step).
+    private func scheduleLoopUpdate() {
+        loopUpdateItem?.cancel()
+        if closing { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isPlaying, !self.isRecording else { return }
+            self.engine.setLoop(self.cycleOn ? self.song.cycleBeatRange : nil)
+        }
+        loopUpdateItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
     }
 
     private func refreshUndoFlags() {
@@ -235,13 +341,33 @@ final class ProjectSession: ObservableObject, Identifiable {
         canRedo = undoStack.canRedo
     }
 
-    /// Applies an edit that can be undone.
+    /// Applies an edit that can be undone. An edit that changes nothing records no undo step.
     func edit(_ action: (inout Song) -> Void) {
-        undoStack.record(song)
-        refreshUndoFlags()
+        commitOpenGesture()
+        coalesceKey = nil
         var s = song
         action(&s)
+        guard s != song else { return }
+        undoStack.record(song)
         song = s
+        refreshUndoFlags()
+    }
+
+    /// Applies an edit from a continuous control (slider, text field, stepper held down).
+    /// Edits with the same key that follow each other within a second become one undo step.
+    /// Inside an open gesture they belong to the gesture's undo step.
+    func editCoalesced(_ key: String, _ action: (inout Song) -> Void) {
+        var s = song
+        action(&s)
+        guard s != song else { return }
+        let now = Date()
+        if gestureStart == nil && (coalesceKey != key || now.timeIntervalSince(coalesceTime) > ProjectSession.coalesceWindow) {
+            undoStack.record(song)
+        }
+        coalesceKey = key
+        coalesceTime = now
+        song = s
+        refreshUndoFlags()
     }
 
     /// Applies an edit without recording undo (used while a gesture is in progress).
@@ -251,20 +377,44 @@ final class ProjectSession: ObservableObject, Identifiable {
         song = s
     }
 
-    /// Records one undo step at the start of a drag.
+    /// Starts a drag: the whole gesture becomes one undo step (recorded at endGesture, only if something
+    /// changed). A gesture that was left open (its end never arrived) is committed first.
     func beginGesture() {
-        if !gestureOpen {
-            gestureOpen = true
-            undoStack.record(song)
+        commitOpenGesture()
+        coalesceKey = nil
+        gestureStart = song
+    }
+
+    /// Ends the drag and records its undo step.
+    func endGesture() {
+        commitOpenGesture()
+    }
+
+    /// Abandons the drag: the song goes back to how it was at beginGesture, with no undo step.
+    func cancelGesture() {
+        guard let start = gestureStart else { return }
+        gestureStart = nil
+        tempoDragging = false
+        if song != start { song = start }
+        scheduleEngineUpdate()
+    }
+
+    private func commitOpenGesture() {
+        guard let start = gestureStart else { return }
+        gestureStart = nil
+        if tempoDragging {
+            tempoDragging = false
+            scheduleEngineUpdate()
+        }
+        if song != start {
+            undoStack.record(start)
             refreshUndoFlags()
         }
     }
 
-    func endGesture() {
-        gestureOpen = false
-    }
-
     func undo() {
+        commitOpenGesture()
+        coalesceKey = nil
         guard let previous = undoStack.undo(current: song) else { return }
         song = previous
         refreshUndoFlags()
@@ -272,6 +422,8 @@ final class ProjectSession: ObservableObject, Identifiable {
     }
 
     func redo() {
+        commitOpenGesture()
+        coalesceKey = nil
         guard let next = undoStack.redo(current: song) else { return }
         song = next
         refreshUndoFlags()
@@ -294,12 +446,71 @@ final class ProjectSession: ObservableObject, Identifiable {
         if undo { edit(apply) } else { mutate(apply) }
     }
 
-    func updateTrack(_ id: UUID, undo: Bool = true, _ action: (inout Track) -> Void) {
+    /// - Parameter coalesce: for continuous controls (name typing, volume, pan, reverb sliders): a short key
+    ///   such as "volume"; a burst of changes with the same key on this track becomes one undo step.
+    func updateTrack(_ id: UUID, undo: Bool = true, coalesce: String? = nil, _ action: (inout Track) -> Void) {
         let apply: (inout Song) -> Void = { s in
             guard let ti = s.tracks.firstIndex(where: { $0.id == id }) else { return }
             action(&s.tracks[ti])
         }
-        if undo { edit(apply) } else { mutate(apply) }
+        if let key = coalesce {
+            editCoalesced("track-\(id.uuidString)-\(key)", apply)
+        } else if undo {
+            edit(apply)
+        } else {
+            mutate(apply)
+        }
+    }
+
+    /// Renames a section (name and/or letter) as an undoable edit; typing is coalesced into one undo step.
+    func renameSection(id: UUID, name: String, letter: String? = nil) {
+        editCoalesced("section-\(id.uuidString)") { $0.renameSection(id: id, name: name, letter: letter) }
+    }
+
+    // MARK: - Tempo
+
+    static let tempoRange: ClosedRange<Double> = 40...240
+
+    /// One undoable tempo change (text field, stepper). Repeated changes within a second are one undo step.
+    /// Playback keeps going at the new tempo. Values outside 40-240 are clamped with a message.
+    func setTempo(_ bpm: Double) {
+        guard bpm.isFinite else {
+            ErrorCenter.post("Tempo must be a number between 40 and 240.", warning: true)
+            return
+        }
+        if isRecording {
+            ErrorCenter.post("Stop recording before changing the tempo.", warning: true)
+            return
+        }
+        let t = min(ProjectSession.tempoRange.upperBound, max(ProjectSession.tempoRange.lowerBound, bpm))
+        if t != bpm { ErrorCenter.post("Tempo is limited to 40 to 240 bpm.", warning: true) }
+        editCoalesced("tempo") { $0.tempo = t }
+    }
+
+    /// Call when the tempo slider starts moving (Slider onEditingChanged true).
+    func beginTempoDrag() {
+        if isRecording {
+            ErrorCenter.post("Stop recording before changing the tempo.", warning: true)
+            return
+        }
+        beginGesture()
+        tempoDragging = true
+    }
+
+    /// Call for every slider value. During a drag the song updates at once, playback follows at the end.
+    func dragTempo(_ bpm: Double) {
+        guard tempoDragging else {
+            if !isRecording { setTempo(bpm) }
+            return
+        }
+        guard bpm.isFinite else { return }
+        let t = min(ProjectSession.tempoRange.upperBound, max(ProjectSession.tempoRange.lowerBound, bpm))
+        mutate { $0.tempo = t }
+    }
+
+    /// Call when the slider is released (Slider onEditingChanged false): one undo step, playback follows.
+    func endTempoDrag() {
+        endGesture()
     }
 
     // MARK: - Tracks
@@ -404,22 +615,37 @@ final class ProjectSession: ObservableObject, Identifiable {
     // MARK: - Transport
 
     func play() {
-        if isPlaying { return }
+        if isPlaying || closing { return }
         var from = max(0, stoppedBeat)
         let range: ClosedRange<Double>? = cycleOn ? song.cycleBeatRange : nil
         if let r = range, from < r.lowerBound || from >= r.upperBound { from = r.lowerBound }
         if range == nil && from >= song.lengthBeats - 0.01 { from = 0 }
-        let req = PlayRequest(fromBeat: from, cycle: range, countInBeats: 0, clickEnabled: settings.clickOn,
+        var req = PlayRequest(fromBeat: from, cycle: range, countInBeats: 0, clickEnabled: settings.clickOn,
                               clickVolume: Float(settings.metronomeVolume), recordAudioTrack: nil, recordMIDI: false,
                               latencySeconds: 0)
+        transportGen += 1
+        req.generation = transportGen
         recordStartBeat = from
         followPaused = false
         isPlaying = true
         engine.play(req)
     }
 
+    /// Stops at once: the UI state changes now, so Play right after Stop is never lost.
+    /// A take being recorded is committed when the engine has written it.
     func stop() {
         guard isPlaying else { return }
+        let wasRecording = isRecording
+        let beat = engine.currentBeat()
+        transportGen += 1
+        isPlaying = false
+        isRecording = false
+        playingBar = 0
+        if wasRecording {
+            stoppedBeat = max(0, recordStartBeat)
+        } else if let b = beat {
+            stoppedBeat = max(0, b)
+        }
         engine.stop()
     }
 
@@ -430,11 +656,9 @@ final class ProjectSession: ObservableObject, Identifiable {
     func rewind() {
         if isPlaying {
             guard !isRecording else { return }
-            pendingRewind = true
-            engine.stop()
-        } else {
-            stoppedBeat = cycleOn ? song.cycleBeatRange.lowerBound : 0
+            stop()
         }
+        stoppedBeat = cycleOn ? song.cycleBeatRange.lowerBound : 0
     }
 
     func setPlayhead(_ beat: Double) {
@@ -442,9 +666,11 @@ final class ProjectSession: ObservableObject, Identifiable {
         if isPlaying {
             guard !isRecording else { return }
             let range: ClosedRange<Double>? = cycleOn ? song.cycleBeatRange : nil
-            let req = PlayRequest(fromBeat: b, cycle: range, countInBeats: 0, clickEnabled: settings.clickOn,
+            var req = PlayRequest(fromBeat: b, cycle: range, countInBeats: 0, clickEnabled: settings.clickOn,
                                   clickVolume: Float(settings.metronomeVolume), recordAudioTrack: nil, recordMIDI: false,
                                   latencySeconds: 0)
+            transportGen += 1
+            req.generation = transportGen
             engine.play(req)
         } else {
             stoppedBeat = b
@@ -456,11 +682,12 @@ final class ProjectSession: ObservableObject, Identifiable {
             stop()
             return
         }
+        if closing { return }
         guard let t = armedTrack else {
             ErrorCenter.post("Arm a track first: tap the circle on a track header, then press Record.", warning: true)
             return
         }
-        if isPlaying { engine.stop() }
+        if isPlaying { stop() }
         if t.kind == .audio {
             switch AudioSessionManager.shared.micState {
             case .denied:
@@ -480,6 +707,7 @@ final class ProjectSession: ObservableObject, Identifiable {
     }
 
     private func startRecording(_ t: Track) {
+        if isPlaying || closing { return }
         warnBluetoothOnce()
         let bpb = song.beatsPerBar
         var from = Double(song.barIndex(atBeat: stoppedBeat + bpb * 0.5 - 0.0001)) * bpb
@@ -487,11 +715,13 @@ final class ProjectSession: ObservableObject, Identifiable {
         let range: ClosedRange<Double>? = cycleOn ? song.cycleBeatRange : nil
         if let r = range { from = r.lowerBound }
         let latency = AudioSessionManager.shared.effectiveLatency(overrideMs: settings.latencyOverrideMs)
-        let req = PlayRequest(fromBeat: from, cycle: range, countInBeats: Double(settings.countInBars) * bpb,
+        var req = PlayRequest(fromBeat: from, cycle: range, countInBeats: Double(settings.countInBars) * bpb,
                               clickEnabled: settings.clickOn, clickVolume: Float(settings.metronomeVolume),
                               recordAudioTrack: t.kind == .audio ? t.id : nil, recordMIDI: t.kind == .instrument,
                               latencySeconds: latency)
-        recordingTrackID = t.id
+        transportGen += 1
+        req.generation = transportGen
+        req.recordTrackID = t.id
         recordStartBeat = from
         followPaused = false
         isPlaying = true
@@ -500,24 +730,23 @@ final class ProjectSession: ObservableObject, Identifiable {
     }
 
     private func handleStopped(_ r: StopResult) {
-        let wasRecording = isRecording
-        isPlaying = false
-        isRecording = false
-        playingBar = 0
-        if wasRecording {
-            commitRecording(r)
-        } else if pendingRewind {
-            stoppedBeat = cycleOn ? song.cycleBeatRange.lowerBound : 0
-        } else {
-            stoppedBeat = max(0, r.endBeat)
+        // Only the result of the latest request changes the transport (end of song, device change, errors).
+        if r.generation == transportGen {
+            isPlaying = false
+            isRecording = false
+            playingBar = 0
+            stoppedBeat = r.hasRecording ? max(0, r.startBeat) : max(0, r.endBeat)
         }
-        pendingRewind = false
-        recordingTrackID = nil
+        // A take is always committed, even when the result is stale.
+        if r.hasRecording { commitRecording(r) }
     }
 
     private func commitRecording(_ r: StopResult) {
-        defer { stoppedBeat = max(0, r.startBeat) }
-        guard let trackID = recordingTrackID, let track = song.tracks.first(where: { $0.id == trackID }) else { return }
+        guard let trackID = r.recordTrackID ?? r.audioTrackID else { return }
+        guard let track = song.tracks.first(where: { $0.id == trackID }) else {
+            ErrorCenter.post("The recorded track was deleted, so the take was not kept.", warning: true)
+            return
+        }
         if r.wasRecordingAudio {
             if let failure = r.audioError {
                 ErrorCenter.post("Recording problem: \(failure). The take may be incomplete.")
@@ -609,12 +838,18 @@ final class ProjectSession: ObservableObject, Identifiable {
             end = ceil(end / bpb - 1e-9) * bpb
         }
         var notes: [Note] = []
-        for n in r.midiNotes where n.start >= start - 0.05 {
-            let rel = max(0, n.start - start)
+        // Notes played in the last half beat of the count-in are pickups for the first beat: snap them to it.
+        for n in r.midiNotes where n.start >= start - 0.5 {
+            var rel = n.start - start
+            var length = n.length
+            if rel < 0 {
+                length = max(0.05, length + rel)    // keep the release time
+                rel = 0
+            }
             if rel >= end - start { continue }
-            notes.append(Note(pitch: n.pitch, start: rel, length: min(n.length, end - start - rel), velocity: n.velocity))
+            notes.append(Note(pitch: n.pitch, start: rel, length: min(length, end - start - rel), velocity: n.velocity))
         }
-        let pedal = r.pedal.filter { $0.beat >= start && $0.beat < end }.map { PedalEvent(beat: $0.beat - start, down: $0.down) }
+        let pedal = r.pedal.filter { $0.beat >= start - 0.5 && $0.beat < end }.map { PedalEvent(beat: max(0, $0.beat - start), down: $0.down) }
         guard !notes.isEmpty else {
             ErrorCenter.post("No notes were recorded inside the recording range.", warning: true)
             return
@@ -677,10 +912,12 @@ final class ProjectSession: ObservableObject, Identifiable {
 
     // MARK: - Cycle
 
+    /// Sets the cycle range. Undoable; a drag across the ruler becomes one undo step. While playing
+    /// (not recording) the new loop is picked up live.
     func setCycle(startBar: Int, endBar: Int) {
-        mutate { s in
-            s.cycle = CycleRange(startBar: max(0, startBar), endBar: max(startBar + 1, endBar))
-        }
+        let a = max(0, startBar)
+        let b = max(a + 1, endBar)
+        editCoalesced("cycle") { $0.cycle = CycleRange(startBar: a, endBar: b) }
     }
 
     // MARK: - Saving

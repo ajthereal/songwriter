@@ -66,6 +66,16 @@ enum BandGenerator {
         low + (((pc - low) % 12) + 12) % 12
     }
 
+    /// The second note of a root-five bass line: the chord's own fifth (diminished / augmented when the
+    /// chord has one), placed above the bass note. On a slash chord the bass note is the slash bass, so
+    /// A/C# plays C# then E. When that fifth is the slash bass itself (C/G), the chord root is used instead.
+    static func fifthAboveBass(_ chord: Chord, bassNote: Int) -> Int {
+        let interval = chord.quality.intervals.first { $0 == 7 || $0 == 6 || $0 == 8 } ?? 7
+        var pc = (chord.root + interval) % 12
+        if pc == ((bassNote % 12) + 12) % 12 { pc = chord.root }
+        return pitch(forPitchClass: pc, atOrAbove: bassNote + 1)
+    }
+
     /// Deterministic pseudo random value used for small velocity variation.
     static func hash(_ a: Int, _ b: Int, _ c: Int) -> Int {
         var h: UInt64 = 1469598103934665603
@@ -152,7 +162,7 @@ enum BandGenerator {
             let voice = voicing(chord, low: voicingLow)
             let leftRoot = pitch(forPitchClass: chord.bassPitchClass, atOrAbove: 36)
             let bassRoot = pitch(forPitchClass: chord.bassPitchClass, atOrAbove: bassLow)
-            let bassFifth = pitch(forPitchClass: chord.bassPitchClass + 7, atOrAbove: bassRoot)
+            let bassFifth = fifthAboveBass(chord, bassNote: bassRoot)
             var cellStart = span.start
             while cellStart < span.end - 1e-9 {
                 let barIndex = Int(floor(cellStart / bpb + 1e-9))
@@ -338,12 +348,17 @@ extension Song {
         let track = tracks[ti]
         guard track.kind == .instrument, track.follow else { return }
         var regions: [Region] = []
-        let ranges: [(String, Double, Double)]
+        var ranges: [(String, Double, Double)]
         if sections.isEmpty {
             ranges = [(track.name, 0, lengthBeats)]
         } else {
             ranges = sections.map { s in
                 (s.name, barStartBeat(s.startBar), barStartBeat(s.endBar))
+            }
+            // Chords after the last section still play while following, so keep them too.
+            let tailStart = barStartBeat(sectionsEndBar)
+            if lengthBeats > tailStart + 1e-9 {
+                ranges.append(("End", tailStart, lengthBeats))
             }
         }
         for (name, a, b) in ranges {

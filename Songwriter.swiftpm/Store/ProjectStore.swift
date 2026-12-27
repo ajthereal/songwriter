@@ -80,7 +80,7 @@ final class ProjectStore {
         }
     }
 
-    /// Writes song.json atomically.
+    /// Writes song.json atomically (temporary file + rename), so a crash mid-save never leaves a half-written file.
     func save(_ song: Song) throws {
         try ensureDirs(song.id)
         let data = try SongCodec.encode(song)
@@ -148,5 +148,37 @@ final class ProjectStore {
 
     func audioFileURL(project: UUID, fileName: String) -> URL {
         audioDir(project).appendingPathComponent(fileName)
+    }
+
+    /// Deletes recordings in the project's audio folder that no take in the *saved* song.json uses.
+    /// Conservative: does nothing when song.json is missing or unreadable, only touches audio files
+    /// (caf, wav, m4a, aif, aiff, mp3) and skips files changed in the last `minimumAge` seconds.
+    /// Call it when a project is opened or closed (after saving), when the undo history is empty,
+    /// because an undo could bring back a take whose file was deleted. Returns how many files were removed.
+    @discardableResult
+    func cleanUnusedAudio(projectID: UUID, minimumAge: TimeInterval = 60) -> Int {
+        guard let data = try? Data(contentsOf: songURL(projectID)),
+              let song = try? SongCodec.decode(data) else { return 0 }
+        let dir = audioDir(projectID)
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        var infos: [AudioCleanup.FileInfo] = []
+        var urls: [String: URL] = [:]
+        for url in items {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true,
+                  let modified = values.contentModificationDate else { continue }
+            let name = url.lastPathComponent
+            infos.append(AudioCleanup.FileInfo(name: name, modified: modified))
+            urls[name] = url
+        }
+        var removed = 0
+        for name in AudioCleanup.unusedFiles(infos, song: song, now: Date(), minimumAge: minimumAge) {
+            guard let url = urls[name] else { continue }
+            if (try? fm.removeItem(at: url)) != nil { removed += 1 }
+        }
+        return removed
     }
 }

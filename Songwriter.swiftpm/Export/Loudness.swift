@@ -79,6 +79,11 @@ enum Loudness {
                 blocks.append(e / blockLen)
             }
         }
+        return gatedLoudness(blockPowers: blocks)
+    }
+
+    /// BS.1770 gating (absolute -70 LUFS, then relative -10 LU) over 400 ms block mean squares.
+    static func gatedLoudness(blockPowers blocks: [Double]) -> Double? {
         func lufs(_ z: Double) -> Double { -0.691 + 10.0 * log10(max(z, 1e-20)) }
 
         let absGated = blocks.filter { lufs($0) > -70.0 }
@@ -203,5 +208,471 @@ enum Loudness {
                 for i in 0..<n { channels[c][i] *= scale }
             }
         }
+    }
+}
+
+// MARK: - Streaming (chunked) loudness, true peak and limiter
+//
+// The bouncer never holds a whole song in memory. It renders in chunks and feeds these types chunk by chunk.
+// Memory use is a few kilobytes plus one Double per 100 ms of audio (the loudness gating blocks).
+
+/// Copies non-interleaved channel arrays into one temporary buffer and hands out a pointer per channel.
+private func withChannelPointers<R>(_ channels: [[Float]], channelCount: Int, frames n: Int,
+                                    _ body: ([UnsafePointer<Float>]) -> R) -> R {
+    let count = max(1, channelCount)
+    let storage = UnsafeMutablePointer<Float>.allocate(capacity: max(1, count * n))
+    defer { storage.deallocate() }
+    var ptrs: [UnsafePointer<Float>] = []
+    for c in 0..<count {
+        let dst = storage + c * n
+        if channels.isEmpty {
+            for i in 0..<n { dst[i] = 0 }
+        } else {
+            let src = channels[min(c, channels.count - 1)]
+            for i in 0..<n { dst[i] = i < src.count ? src[i] : 0 }
+        }
+        ptrs.append(UnsafePointer(dst))
+    }
+    return body(ptrs)
+}
+
+/// Streaming ITU-R BS.1770-4 integrated loudness meter (K-weighting, 400 ms blocks with 75% overlap,
+/// absolute and relative gating). Feed chunks of any size; the result matches `Loudness.integratedLUFS`.
+struct LoudnessMeter {
+    let sampleRate: Double
+    let channelCount: Int
+    private var shelves: [Loudness.Biquad]
+    private var highpasses: [Loudness.Biquad]
+    private let hop: Int
+    private var fill = 0
+    private var partial: [Double]
+    private var recent: [Double] = []          // the last (up to 3) 100 ms chunk energies, oldest first
+    /// Mean square (summed over channels) of each 400 ms block so far.
+    private(set) var blockPowers: [Double] = []
+    private(set) var framesProcessed = 0
+
+    init(channelCount: Int, sampleRate: Double) {
+        let count = max(1, channelCount)
+        self.sampleRate = sampleRate
+        self.channelCount = count
+        let k = Loudness.kWeighting(sampleRate: sampleRate)
+        shelves = Array(repeating: k.shelf, count: count)
+        highpasses = Array(repeating: k.highpass, count: count)
+        hop = max(1, Int((sampleRate * 0.1).rounded()))
+        partial = Array(repeating: 0, count: count)
+    }
+
+    /// Integrated loudness in LUFS so far (nil when too short or silent).
+    var integratedLUFS: Double? { Loudness.gatedLoudness(blockPowers: blockPowers) }
+
+    /// Feeds `frameCount` frames; one pointer per channel.
+    mutating func process(_ channels: [UnsafePointer<Float>], frameCount n: Int) {
+        guard n > 0, !channels.isEmpty else { return }
+        let done = (fill + n) / hop
+        var completed = [Double](repeating: 0, count: done)
+        for c in 0..<channelCount {
+            let src = channels[min(c, channels.count - 1)]
+            var sh = shelves[c]
+            var hp = highpasses[c]
+            var acc = partial[c]
+            var f = fill
+            var k = 0
+            for i in 0..<n {
+                let y = hp.process(sh.process(Double(src[i])))
+                acc += y * y
+                f += 1
+                if f == hop {
+                    completed[k] += acc
+                    k += 1
+                    acc = 0
+                    f = 0
+                }
+            }
+            shelves[c] = sh
+            highpasses[c] = hp
+            partial[c] = acc
+        }
+        fill = (fill + n) % hop
+        framesProcessed += n
+        for e in completed { pushChunk(e) }
+    }
+
+    /// Convenience for arrays (one array per channel, equal lengths).
+    mutating func process(_ channels: [[Float]]) {
+        guard let n = channels.first?.count, n > 0 else { return }
+        let count = channelCount
+        withChannelPointers(channels, channelCount: count, frames: n) { ptrs in
+            self.process(ptrs, frameCount: n)
+        }
+    }
+
+    private mutating func pushChunk(_ e: Double) {
+        if recent.count == 3 {
+            var sum = 0.0
+            sum += recent[0]
+            sum += recent[1]
+            sum += recent[2]
+            sum += e
+            blockPowers.append(sum / Double(hop * 4))
+            recent.removeFirst()
+        }
+        recent.append(e)
+    }
+}
+
+/// 4x oversampling interpolator used for true-peak estimation: a 12-tap Hann-windowed sinc, split into the three
+/// fractional phases 0.25, 0.5 and 0.75 between two samples (polyphase FIR).
+enum TruePeakFIR {
+    /// Taps on each side of the interval being interpolated.
+    static let half = 6
+    static let taps = 12
+
+    /// coefficients[p * 12 + m]: phase p (0.25, 0.5, 0.75), tap m multiplies x[j - 5 + m] for the interval x[j]...x[j + 1].
+    static let coefficients: [Float] = {
+        var out = [Float](repeating: 0, count: 36)
+        for p in 0..<3 {
+            let d = Double(p + 1) / 4.0
+            var row = [Double](repeating: 0, count: 12)
+            var sum = 0.0
+            for m in 0..<12 {
+                let t = d - Double(m - 5)
+                let sinc = abs(t) < 1e-12 ? 1.0 : sin(Double.pi * t) / (Double.pi * t)
+                let u = t / Double(TruePeakFIR.half)
+                let window = abs(u) < 1.0 ? 0.5 * (1.0 + cos(Double.pi * u)) : 0.0
+                row[m] = sinc * window
+                sum += row[m]
+            }
+            for m in 0..<12 { out[p * 12 + m] = Float(row[m] / sum) }
+        }
+        return out
+    }()
+
+    /// The largest factor by which an interpolated value can exceed the largest sample under the taps.
+    static let bound: Float = {
+        var b: Float = 1
+        for p in 0..<3 {
+            var s: Float = 0
+            for m in 0..<12 { s += abs(TruePeakFIR.coefficients[p * 12 + m]) }
+            b = max(b, s)
+        }
+        return b
+    }()
+
+    /// Peak of the interval between x[t - 6] and x[t - 5] (both samples and three points in between).
+    /// `ring` holds one channel's recent samples; t is the index of the newest sample.
+    @inline(__always)
+    static func intervalPeak(_ ring: UnsafeMutablePointer<Float>, mask: Int, newest t: Int,
+                             _ c: UnsafeMutablePointer<Float>) -> Float {
+        var v1: Float = 0
+        var v2: Float = 0
+        var v3: Float = 0
+        let base = t - 11
+        for m in 0..<12 {
+            let x = ring[(base + m) & mask]
+            v1 += c[m] * x
+            v2 += c[12 + m] * x
+            v3 += c[24 + m] * x
+        }
+        let a = abs(ring[(t - 6) & mask])
+        let b = abs(ring[(t - 5) & mask])
+        return max(max(a, b), max(abs(v1), max(abs(v2), abs(v3))))
+    }
+
+    static func makeCoefficientBuffer() -> UnsafeMutablePointer<Float> {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 36)
+        for i in 0..<36 { p[i] = TruePeakFIR.coefficients[i] }
+        return p
+    }
+}
+
+/// Streaming true-peak meter (4x oversampled). Call `finish()` after the last chunk so the final samples are measured.
+final class TruePeakMeter {
+    let channelCount: Int
+    private let ring: UnsafeMutablePointer<Float>      // 16 samples per channel
+    private let flags: UnsafeMutablePointer<Int>       // loud-channel count per frame, 16 frames
+    private let coeffs: UnsafeMutablePointer<Float>
+    private let zeros: UnsafeMutablePointer<Float>
+    private var loud = 0
+    private var t = 0
+    private var finished = false
+    /// Highest estimated true peak so far (linear).
+    private(set) var peak: Float = 0
+
+    init(channelCount: Int) {
+        let count = max(1, channelCount)
+        self.channelCount = count
+        let ringBuf = UnsafeMutablePointer<Float>.allocate(capacity: 16 * count)
+        ringBuf.initialize(repeating: 0, count: 16 * count)
+        ring = ringBuf
+        let flagsBuf = UnsafeMutablePointer<Int>.allocate(capacity: 16)
+        flagsBuf.initialize(repeating: 0, count: 16)
+        flags = flagsBuf
+        coeffs = TruePeakFIR.makeCoefficientBuffer()
+        let zerosBuf = UnsafeMutablePointer<Float>.allocate(capacity: 16)
+        zerosBuf.initialize(repeating: 0, count: 16)
+        zeros = zerosBuf
+    }
+
+    deinit {
+        ring.deallocate()
+        flags.deallocate()
+        coeffs.deallocate()
+        zeros.deallocate()
+    }
+
+    var peakDB: Double { Loudness.dB(fromLinear: Double(peak)) }
+
+    func process(_ channels: [UnsafePointer<Float>], frameCount n: Int) {
+        guard n > 0, !channels.isEmpty else { return }
+        let span = 2 * TruePeakFIR.half
+        for i in 0..<n {
+            let threshold = peak / TruePeakFIR.bound
+            var count = 0
+            for c in 0..<channelCount {
+                let x = channels[min(c, channels.count - 1)][i]
+                ring[c * 16 + (t & 15)] = x
+                if abs(x) > threshold { count += 1 }
+            }
+            loud -= flags[(t - span) & 15]
+            flags[t & 15] = count
+            loud += count
+            if loud > 0 {
+                for c in 0..<channelCount {
+                    let p = TruePeakFIR.intervalPeak(ring + c * 16, mask: 15, newest: t, coeffs)
+                    if p > peak { peak = p }
+                }
+            }
+            t += 1
+        }
+    }
+
+    func process(_ channels: [[Float]]) {
+        guard let n = channels.first?.count, n > 0 else { return }
+        withChannelPointers(channels, channelCount: self.channelCount, frames: n) { ptrs in
+            self.process(ptrs, frameCount: n)
+        }
+    }
+
+    /// Measures the last few samples (the interpolator looks ahead by a few samples).
+    func finish() {
+        guard !finished else { return }
+        finished = true
+        let ptrs = [UnsafePointer<Float>](repeating: UnsafePointer(zeros), count: channelCount)
+        process(ptrs, frameCount: TruePeakFIR.half)
+    }
+}
+
+/// Streaming look-ahead limiter with 4x oversampled (true-peak) detection.
+///
+/// Signal flow per frame: input x pre-gain, true-peak detection, required gain, sliding minimum over the look-ahead
+/// window, release, then a box filter of the same length. Because every gain value that reaches a sample is a mean of
+/// values no larger than that sample's required gain, peaks never pass the ceiling; a final clamp guards the samples.
+/// Output lags input by `latency` frames. Every output frame comes out exactly once: the frames returned by all
+/// `process` calls followed by `finish` add up to the number of input frames.
+final class StreamingLimiter {
+    let channelCount: Int
+    /// Hard ceiling (linear).
+    let ceiling: Float
+    let preGain: Float
+    /// Frames of delay between input and output.
+    let latency: Int
+    private let target: Float          // ceiling minus 0.1 dB, the level the gain envelope aims at
+    private let threshold: Float       // below this no interpolated value can reach the target
+    private let window: Int
+    private let cap: Int
+    private let mask: Int
+    private let ring: UnsafeMutablePointer<Float>
+    private let coeffs: UnsafeMutablePointer<Float>
+    private let flags: UnsafeMutablePointer<Int>
+    private var loud = 0
+    private var prevPeak: Float = 0
+    private let dqIdx: UnsafeMutablePointer<Int>
+    private let dqVal: UnsafeMutablePointer<Float>
+    private let dqMask: Int
+    private var dqHead = 0
+    private var dqSize = 0
+    private let releaseCoef: Float
+    private var envPrev: Float = 1
+    private let box: UnsafeMutablePointer<Float>
+    private var boxPos = 0
+    private var boxSum: Double
+    private let zeros: UnsafeMutablePointer<Float>
+    private var t = 0
+    private var finished = false
+    /// Smallest gain applied so far (1 = never limited).
+    private(set) var minimumGain: Float = 1
+
+    init(channelCount: Int, sampleRate: Double, ceilingDB: Double, preGain: Float = 1,
+         lookaheadSeconds: Double = 0.005, releaseSeconds: Double = 0.1) {
+        let count = max(1, channelCount)
+        self.channelCount = count
+        self.preGain = preGain
+        ceiling = Float(Loudness.linear(fromDB: ceilingDB))
+        let aim = Float(Loudness.linear(fromDB: ceilingDB - 0.1))
+        target = aim
+        threshold = aim / TruePeakFIR.bound
+        let w = max(2, Int(sampleRate * lookaheadSeconds))
+        window = w
+        let lat = TruePeakFIR.half + w - 1
+        latency = lat
+        var c = 16
+        while c < lat + 1 { c *= 2 }
+        cap = c
+        mask = c - 1
+        let ringBuf = UnsafeMutablePointer<Float>.allocate(capacity: c * count)
+        ringBuf.initialize(repeating: 0, count: c * count)
+        ring = ringBuf
+        coeffs = TruePeakFIR.makeCoefficientBuffer()
+        let flagsBuf = UnsafeMutablePointer<Int>.allocate(capacity: 16)
+        flagsBuf.initialize(repeating: 0, count: 16)
+        flags = flagsBuf
+        var dc = 2
+        while dc < w + 1 { dc *= 2 }
+        dqMask = dc - 1
+        let dqIdxBuf = UnsafeMutablePointer<Int>.allocate(capacity: dc)
+        dqIdxBuf.initialize(repeating: 0, count: dc)
+        dqIdx = dqIdxBuf
+        let dqValBuf = UnsafeMutablePointer<Float>.allocate(capacity: dc)
+        dqValBuf.initialize(repeating: 1, count: dc)
+        dqVal = dqValBuf
+        let rs = max(1.0, releaseSeconds * sampleRate)
+        releaseCoef = Float(exp(-1.0 / rs))
+        let boxBuf = UnsafeMutablePointer<Float>.allocate(capacity: w)
+        boxBuf.initialize(repeating: 1, count: w)
+        box = boxBuf
+        boxSum = Double(w)
+        let zerosBuf = UnsafeMutablePointer<Float>.allocate(capacity: 1)
+        zerosBuf.initialize(to: 0)
+        zeros = zerosBuf
+    }
+
+    deinit {
+        ring.deallocate()
+        coeffs.deallocate()
+        flags.deallocate()
+        dqIdx.deallocate()
+        dqVal.deallocate()
+        box.deallocate()
+        zeros.deallocate()
+    }
+
+    /// Smallest gain applied so far, in dB (0 = never limited).
+    var maximumReductionDB: Double { Loudness.dB(fromLinear: Double(minimumGain)) }
+
+    /// Feeds `frameCount` input frames and writes the frames that are ready to `output` (capacity >= frameCount).
+    /// Returns the number of frames written.
+    @discardableResult
+    func process(_ input: [UnsafePointer<Float>], frameCount n: Int, output: [UnsafeMutablePointer<Float>]) -> Int {
+        guard n > 0, !input.isEmpty, !output.isEmpty, !finished else { return 0 }
+        return run(input, silent: false, frameCount: n, output: output)
+    }
+
+    /// Flushes the look-ahead: writes the last `latency` frames to `output` (capacity >= latency). Returns frames written.
+    @discardableResult
+    func finish(output: [UnsafeMutablePointer<Float>]) -> Int {
+        guard !finished, !output.isEmpty else { return 0 }
+        finished = true
+        let ptrs = [UnsafePointer<Float>](repeating: UnsafePointer(zeros), count: channelCount)
+        return run(ptrs, silent: true, frameCount: latency, output: output)
+    }
+
+    /// Convenience for arrays: returns the frames that are ready (one array per channel).
+    func process(_ input: [[Float]]) -> [[Float]] {
+        guard let n = input.first?.count, n > 0 else { return Array(repeating: [], count: channelCount) }
+        return collect(capacity: n) { out in
+            withChannelPointers(input, channelCount: self.channelCount, frames: n) { ptrs in
+                self.process(ptrs, frameCount: n, output: out)
+            }
+        }
+    }
+
+    /// Convenience for arrays: the remaining frames after the last `process` call.
+    func finish() -> [[Float]] {
+        return collect(capacity: max(1, latency)) { out in self.finish(output: out) }
+    }
+
+    private func collect(capacity: Int, _ body: ([UnsafeMutablePointer<Float>]) -> Int) -> [[Float]] {
+        let storage = UnsafeMutablePointer<Float>.allocate(capacity: capacity * channelCount)
+        defer { storage.deallocate() }
+        var ptrs: [UnsafeMutablePointer<Float>] = []
+        for c in 0..<channelCount { ptrs.append(storage + c * capacity) }
+        let got = body(ptrs)
+        var out: [[Float]] = []
+        for c in 0..<channelCount {
+            out.append(Array(UnsafeBufferPointer(start: ptrs[c], count: got)))
+        }
+        return out
+    }
+
+    private func run(_ input: [UnsafePointer<Float>], silent: Bool, frameCount n: Int,
+                     output: [UnsafeMutablePointer<Float>]) -> Int {
+        let span = 2 * TruePeakFIR.half
+        let half = TruePeakFIR.half
+        let inCount = input.count
+        let outCount = output.count
+        var written = 0
+        for i in 0..<n {
+            let now = t
+            var count = 0
+            for c in 0..<channelCount {
+                let x: Float = silent ? 0 : input[min(c, inCount - 1)][i] * preGain
+                ring[c * cap + (now & mask)] = x
+                if abs(x) > threshold { count += 1 }
+            }
+            loud -= flags[(now - span) & 15]
+            flags[now & 15] = count
+            loud += count
+
+            // True peak of the interval j...j+1, j = now - half.
+            var pj: Float = 0
+            if loud > 0 {
+                for c in 0..<channelCount {
+                    let p = TruePeakFIR.intervalPeak(ring + c * cap, mask: mask, newest: now, coeffs)
+                    if p > pj { pj = p }
+                }
+            }
+            // Frame j touches the intervals before and after it.
+            let pk = max(prevPeak, pj)
+            prevPeak = pj
+            let required: Float = pk > target ? target / pk : 1
+
+            // Sliding minimum of the required gain over the look-ahead window.
+            let j = now - half
+            while dqSize > 0 && dqVal[(dqHead + dqSize - 1) & dqMask] >= required { dqSize -= 1 }
+            dqIdx[(dqHead + dqSize) & dqMask] = j
+            dqVal[(dqHead + dqSize) & dqMask] = required
+            dqSize += 1
+            while dqIdx[dqHead] <= j - window {
+                dqHead = (dqHead + 1) & dqMask
+                dqSize -= 1
+            }
+            let minimum = dqVal[dqHead]
+
+            // Instant attack (already smoothed by the box filter), exponential release toward 1.
+            let released = 1 - (1 - envPrev) * releaseCoef
+            let env = min(minimum, released)
+            envPrev = env
+
+            // Box filter over the window gives the gain for frame j - window + 1 = now - latency.
+            boxSum += Double(env) - Double(box[boxPos])
+            box[boxPos] = env
+            boxPos += 1
+            if boxPos == window { boxPos = 0 }
+
+            if now >= latency {
+                let gain = min(1, Float(boxSum / Double(window)))
+                if gain < minimumGain { minimumGain = gain }
+                let o = now - latency
+                for c in 0..<channelCount {
+                    var y = ring[c * cap + (o & mask)] * gain
+                    if y > ceiling { y = ceiling } else if y < -ceiling { y = -ceiling }
+                    let dst = output[min(c, outCount - 1)]
+                    dst[written] = y
+                }
+                written += 1
+            }
+            t = now + 1
+        }
+        return written
     }
 }

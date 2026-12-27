@@ -50,7 +50,7 @@ final class SongModelTests: XCTestCase {
         XCTAssertNotNil(newID)
         XCTAssertEqual(s.sections.count, 3)
         XCTAssertEqual(s.sections.map { $0.startBar }, [0, 2, 4])
-        XCTAssertEqual(s.sections[1].name, "A")
+        XCTAssertEqual(s.sections[1].name, "A 2")
         XCTAssertNotEqual(s.sections[1].id, originalID)
         // Chords: C at 0, C at 8 (the copy), G at 16.
         XCTAssertEqual(s.chords.map { $0.startBeat }, [0, 8, 16])

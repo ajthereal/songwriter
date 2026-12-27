@@ -26,6 +26,10 @@ enum LeadSheetPDF {
         let lines = ChartLayout.lines(for: song)
         let contentWidth = page.width - margin * 2
         let barWidth = contentWidth / 4.0
+        let bottom = page.height - margin
+        let lyricWidth = contentWidth - 8
+        let lyricLineHeight = max(16, (lyricFont.lineHeight + 2).rounded(.up))
+        let titleLineHeight = (titleFont.lineHeight + 2).rounded(.up)
 
         let data = renderer.pdfData { ctx in
             var y: CGFloat = margin
@@ -34,18 +38,34 @@ enum LeadSheetPDF {
                 y = margin
             }
             newPage()
-            (song.title as NSString).draw(at: CGPoint(x: margin, y: y), withAttributes: [.font: titleFont, .foregroundColor: ink])
-            y += 36
+            let titleLines = LeadSheetPDF.wrap(song.title, font: titleFont, width: contentWidth)
+            for t in titleLines {
+                (t as NSString).draw(at: CGPoint(x: margin, y: y), withAttributes: [.font: titleFont, .foregroundColor: ink])
+                y += titleLineHeight
+            }
+            y += max(0, 36 - titleLineHeight)
             let sub = "Key of \(song.key.displayName)   \u{2022}   \(Int(song.tempo.rounded())) bpm   \u{2022}   \(song.timeSignature.label)"
             (sub as NSString).draw(at: CGPoint(x: margin, y: y), withAttributes: [.font: subFont, .foregroundColor: ink2])
             y += 28
 
+            // Draws wrapped lyric lines, starting a new page whenever one would run past the bottom margin.
+            func drawLyric(_ wrapped: [String]) {
+                for text in wrapped {
+                    if y + lyricLineHeight > bottom { newPage() }
+                    (text as NSString).draw(at: CGPoint(x: margin + 4, y: y), withAttributes: [.font: lyricFont, .foregroundColor: ink2])
+                    y += lyricLineHeight
+                }
+            }
+
             for line in lines {
                 let hasBars = !line.bars.isEmpty
-                var needed: CGFloat = hasBars ? 40 : 18
-                if line.showSectionHeader { needed += 26 }
-                if !line.lyric.isEmpty && hasBars { needed += 16 }
-                if y + needed > page.height - margin { newPage() }
+                let wrapped = line.lyric.isEmpty ? [] : LeadSheetPDF.wrap(line.lyric, font: lyricFont, width: lyricWidth)
+                // Keep a section header, its bar row and the lyric under it together when they fit on one page.
+                var needed: CGFloat = hasBars ? 38 : lyricLineHeight
+                if line.showSectionHeader { needed += 28 }
+                if hasBars { needed += CGFloat(wrapped.count) * lyricLineHeight }
+                needed = min(needed, bottom - margin)
+                if y + needed > bottom { newPage() }
 
                 if line.showSectionHeader {
                     let s = song.sections[line.sectionIndex]
@@ -97,17 +117,49 @@ enum LeadSheetPDF {
                     lineColor.setStroke()
                     l.stroke()
                     y += rowHeight + 2
-                    if !line.lyric.isEmpty {
-                        (line.lyric as NSString).draw(at: CGPoint(x: margin + 4, y: y), withAttributes: [.font: lyricFont, .foregroundColor: ink2])
-                        y += 16
-                    }
+                    drawLyric(wrapped)
                     y += 8
                 } else {
-                    (line.lyric as NSString).draw(at: CGPoint(x: margin + 4, y: y), withAttributes: [.font: lyricFont, .foregroundColor: ink2])
-                    y += 16
+                    drawLyric(wrapped)
                 }
             }
         }
         return data
+    }
+
+    /// Splits text into lines that fit `width` (word wrap; a word wider than the line is broken by characters).
+    static func wrap(_ text: String, font: UIFont, width: CGFloat) -> [String] {
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        func measure(_ s: String) -> CGFloat { (s as NSString).size(withAttributes: attrs).width }
+        var out: [String] = []
+        for paragraph in text.components(separatedBy: "\n") {
+            var current = ""
+            for word in paragraph.split(separator: " ", omittingEmptySubsequences: true).map(String.init) {
+                let candidate = current.isEmpty ? word : current + " " + word
+                if measure(candidate) <= width {
+                    current = candidate
+                    continue
+                }
+                if !current.isEmpty {
+                    out.append(current)
+                    current = ""
+                }
+                if measure(word) <= width {
+                    current = word
+                    continue
+                }
+                var piece = ""
+                for ch in word {
+                    if !piece.isEmpty && measure(piece + String(ch)) > width {
+                        out.append(piece)
+                        piece = ""
+                    }
+                    piece.append(ch)
+                }
+                current = piece
+            }
+            out.append(current)
+        }
+        return out
     }
 }

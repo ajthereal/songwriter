@@ -1,14 +1,36 @@
 import Foundation
 import CoreMIDI
+import AVFoundation
 
 /// Receives MIDI 1.0 channel voice messages from every connected source (USB-C and Bluetooth keyboards).
 final class MIDIInput {
     static let shared = MIDIInput()
-    var onNoteOn: ((Int, Int) -> Void)?
-    var onNoteOff: ((Int) -> Void)?
-    var onSustain: ((Bool) -> Void)?
+
+    /// Note, velocity, host time in seconds (0 when the source gave no time stamp). Called on the CoreMIDI thread.
+    var onNoteOn: ((Int, Int, Double) -> Void)? {
+        get { lock.sync { handlers.noteOn } }
+        set { lock.sync { handlers.noteOn = newValue } }
+    }
+    /// Note, host time in seconds (0 = unknown). Called on the CoreMIDI thread.
+    var onNoteOff: ((Int, Double) -> Void)? {
+        get { lock.sync { handlers.noteOff } }
+        set { lock.sync { handlers.noteOff = newValue } }
+    }
+    /// Pedal down, host time in seconds (0 = unknown). Called on the CoreMIDI thread.
+    var onSustain: ((Bool, Double) -> Void)? {
+        get { lock.sync { handlers.sustain } }
+        set { lock.sync { handlers.sustain = newValue } }
+    }
     /// Called on the main thread when the number of connected sources changes.
     var onSourcesChanged: ((Int) -> Void)?
+
+    /// Set on the main thread, read on the CoreMIDI thread: always accessed under `lock`.
+    private struct Handlers {
+        var noteOn: ((Int, Int, Double) -> Void)?
+        var noteOff: ((Int, Double) -> Void)?
+        var sustain: ((Bool, Double) -> Void)?
+    }
+    private var handlers = Handlers()
 
     private var client = MIDIClientRef()
     private var port = MIDIPortRef()
@@ -70,21 +92,24 @@ final class MIDIInput {
     }
 
     private func handle(_ listPtr: UnsafePointer<MIDIEventList>) {
+        let h: Handlers = lock.sync { handlers }
         for packetPtr in listPtr.unsafeSequence() {
             let packet = packetPtr.pointee
             let count = Int(packet.wordCount)
+            let stamp = packet.timeStamp
+            let host: Double = stamp == 0 ? 0 : AVAudioTime.seconds(forHostTime: stamp)
             withUnsafeBytes(of: packet.words) { raw in
                 let words = raw.bindMemory(to: UInt32.self)
                 var i = 0
                 while i < count && i < words.count {
-                    process(words[i])
+                    process(words[i], host: host, h)
                     i += 1
                 }
             }
         }
     }
 
-    private func process(_ word: UInt32) {
+    private func process(_ word: UInt32, host: Double, _ h: Handlers) {
         let messageType = (word >> 28) & 0xF
         guard messageType == 0x2 else { return }       // MIDI 1.0 channel voice
         let status = Int((word >> 16) & 0xF0)
@@ -92,11 +117,11 @@ final class MIDIInput {
         let data2 = Int(word & 0x7F)
         switch status {
         case 0x90:
-            if data2 > 0 { onNoteOn?(data1, data2) } else { onNoteOff?(data1) }
+            if data2 > 0 { h.noteOn?(data1, data2, host) } else { h.noteOff?(data1, host) }
         case 0x80:
-            onNoteOff?(data1)
+            h.noteOff?(data1, host)
         case 0xB0:
-            if data1 == 64 { onSustain?(data2 >= 64) }
+            if data1 == 64 { h.sustain?(data2 >= 64, host) }
         default:
             break
         }

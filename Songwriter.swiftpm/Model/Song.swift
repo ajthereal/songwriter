@@ -8,6 +8,10 @@ struct Note: Codable, Equatable, Identifiable {
     var length: Double
     var velocity: Int
 
+    enum CodingKeys: String, CodingKey {
+        case id, pitch, start, length, velocity
+    }
+
     init(id: UUID = UUID(), pitch: Int, start: Double, length: Double, velocity: Int = 90) {
         self.id = id
         self.pitch = pitch
@@ -32,6 +36,10 @@ struct Take: Codable, Equatable, Identifiable {
     var offset: Double
     /// Usable length in seconds.
     var duration: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, fileName, offset, duration
+    }
 
     init(id: UUID = UUID(), name: String, fileName: String, offset: Double, duration: Double) {
         self.id = id
@@ -59,6 +67,10 @@ struct Region: Codable, Equatable, Identifiable {
     var activeTake: Int
     /// Extra seconds skipped in the active take (set by trimming and splitting).
     var audioOffset: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, startBeat, lengthBeats, notes, pedal, takes, activeTake, audioOffset
+    }
 
     init(id: UUID = UUID(), name: String, kind: RegionKind, startBeat: Double, lengthBeats: Double,
          notes: [Note] = [], pedal: [PedalEvent] = [], takes: [Take] = [], activeTake: Int = 0, audioOffset: Double = 0) {
@@ -228,6 +240,10 @@ struct Track: Codable, Equatable, Identifiable {
     var vocalChain: Bool
     var reverbAmount: Double
 
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, instrument, colorKey, volume, pan, muted, solo, follow, style, regions, vocalChain, reverbAmount
+    }
+
     init(id: UUID = UUID(), name: String, kind: TrackKind, instrument: InstrumentKind = .grandPiano,
          colorKey: TrackColorKey? = nil, volume: Double = 0.8, pan: Double = 0, muted: Bool = false, solo: Bool = false,
          follow: Bool = false, style: BandStyle? = nil, regions: [Region] = [], vocalChain: Bool = true, reverbAmount: Double = 0.2) {
@@ -263,6 +279,10 @@ struct SongSection: Codable, Equatable, Identifiable {
     var lengthBars: Int
     var lyrics: String
 
+    enum CodingKeys: String, CodingKey {
+        case id, name, letter, startBar, lengthBars, lyrics
+    }
+
     init(id: UUID = UUID(), name: String, letter: String, startBar: Int = 0, lengthBars: Int, lyrics: String = "") {
         self.id = id
         self.name = name
@@ -280,6 +300,10 @@ struct ChordEvent: Codable, Equatable, Identifiable {
     /// Absolute beat position (bar start or half bar).
     var startBeat: Double
     var chord: Chord
+
+    enum CodingKeys: String, CodingKey {
+        case id, startBeat, chord
+    }
 
     init(id: UUID = UUID(), startBeat: Double, chord: Chord) {
         self.id = id
@@ -306,6 +330,10 @@ struct Song: Codable, Equatable, Identifiable {
     var chords: [ChordEvent]
     var tracks: [Track]
     var cycle: CycleRange
+
+    enum CodingKeys: String, CodingKey {
+        case version, id, title, tempo, key, timeSignature, sections, chords, tracks, cycle
+    }
 
     init(id: UUID = UUID(), title: String = "Untitled Song", tempo: Double = 90, key: SongKey = SongKey(root: 0),
          timeSignature: TimeSignature = .fourFour, sections: [SongSection] = [], chords: [ChordEvent] = [],
@@ -341,10 +369,148 @@ enum SongCodec {
         let decoder = JSONDecoder()
         guard let probe = try? decoder.decode(VersionProbe.self, from: data) else { throw CodecError.unreadable }
         if probe.version > Song.currentVersion || probe.version < 1 { throw CodecError.unsupportedVersion(probe.version) }
+        let song: Song
         do {
-            return try decoder.decode(Song.self, from: data)
+            song = try decoder.decode(Song.self, from: data)
         } catch {
             throw CodecError.unreadable
         }
+        return migrate(song, from: probe.version)
+    }
+
+    /// Upgrades a song read from an older schema version to `Song.currentVersion`.
+    /// Add one case per schema change; each case falls through to the next newer one.
+    static func migrate(_ song: Song, from version: Int) -> Song {
+        var s = song
+        var v = version
+        while v < Song.currentVersion {
+            switch v {
+            // case 1: (v1 -> v2 changes go here)
+            default:
+                break
+            }
+            v += 1
+        }
+        s.version = Song.currentVersion
+        return s
+    }
+}
+
+// MARK: - Tolerant decoding
+//
+// Every type decodes missing non-essential fields with a default, so files written before a field
+// existed still open. Encoding stays synthesized (same keys as before), so files remain compatible.
+
+extension KeyedDecodingContainer {
+    /// The value for `key`, or `fallback` when the key is missing or null. A present but malformed value still throws.
+    func value<T: Decodable>(_ key: Key, or fallback: @autoclosure () -> T) throws -> T {
+        if let v = try decodeIfPresent(T.self, forKey: key) { return v }
+        return fallback()
+    }
+
+    /// Like `value(_:or:)` but also falls back when the value cannot be read (e.g. an enum case this version does not know).
+    func lenientValue<T: Decodable>(_ key: Key, or fallback: @autoclosure () -> T) -> T {
+        if let v = try? decodeIfPresent(T.self, forKey: key) { return v }
+        return fallback()
+    }
+}
+
+extension Note {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, or: UUID())
+        pitch = try c.decode(Int.self, forKey: .pitch)
+        start = try c.decode(Double.self, forKey: .start)
+        length = try c.decode(Double.self, forKey: .length)
+        velocity = try c.value(.velocity, or: 90)
+    }
+}
+
+extension Take {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, or: UUID())
+        name = try c.value(.name, or: "Take")
+        fileName = try c.decode(String.self, forKey: .fileName)
+        offset = try c.value(.offset, or: 0.0)
+        duration = try c.decode(Double.self, forKey: .duration)
+    }
+}
+
+extension Region {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, or: UUID())
+        name = try c.value(.name, or: "Region")
+        kind = try c.decode(RegionKind.self, forKey: .kind)
+        startBeat = try c.decode(Double.self, forKey: .startBeat)
+        lengthBeats = try c.decode(Double.self, forKey: .lengthBeats)
+        notes = try c.value(.notes, or: [Note]())
+        pedal = try c.value(.pedal, or: [PedalEvent]())
+        takes = try c.value(.takes, or: [Take]())
+        activeTake = try c.value(.activeTake, or: 0)
+        audioOffset = try c.value(.audioOffset, or: 0.0)
+    }
+}
+
+extension Track {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(TrackKind.self, forKey: .kind)
+        let instrument = c.lenientValue(.instrument, or: InstrumentKind.grandPiano)
+        self.id = try c.value(.id, or: UUID())
+        self.name = try c.value(.name, or: kind == .audio ? "Audio" : instrument.displayName)
+        self.kind = kind
+        self.instrument = instrument
+        self.colorKey = c.lenientValue(.colorKey, or: kind == .audio ? TrackColorKey.vocal : instrument.defaultColor)
+        self.volume = try c.value(.volume, or: 0.8)
+        self.pan = try c.value(.pan, or: 0.0)
+        self.muted = try c.value(.muted, or: false)
+        self.solo = try c.value(.solo, or: false)
+        self.follow = try c.value(.follow, or: false)
+        self.style = c.lenientValue(.style, or: instrument.defaultStyle)
+        self.regions = try c.value(.regions, or: [Region]())
+        self.vocalChain = try c.value(.vocalChain, or: true)
+        self.reverbAmount = try c.value(.reverbAmount, or: 0.2)
+    }
+}
+
+extension SongSection {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, or: UUID())
+        name = try c.value(.name, or: "Section")
+        letter = try c.value(.letter, or: "")
+        let bar: Int = try c.value(.startBar, or: 0)
+        let bars: Int = try c.decode(Int.self, forKey: .lengthBars)
+        startBar = max(0, bar)
+        lengthBars = max(1, bars)
+        lyrics = try c.value(.lyrics, or: "")
+    }
+}
+
+extension ChordEvent {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, or: UUID())
+        startBeat = try c.decode(Double.self, forKey: .startBeat)
+        chord = try c.decode(Chord.self, forKey: .chord)
+    }
+}
+
+extension Song {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.value(.title, or: "Untitled Song")
+        let t = try c.value(.tempo, or: 90.0)
+        tempo = (t.isFinite && t > 0) ? t : 90
+        key = try c.value(.key, or: SongKey(root: 0))
+        timeSignature = try c.value(.timeSignature, or: TimeSignature.fourFour)
+        sections = try c.value(.sections, or: [SongSection]())
+        chords = try c.value(.chords, or: [ChordEvent]())
+        tracks = try c.value(.tracks, or: [Track]())
+        cycle = try c.value(.cycle, or: CycleRange(startBar: 0, endBar: 4))
     }
 }

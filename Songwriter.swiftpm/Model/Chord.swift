@@ -126,6 +126,10 @@ struct Chord: Codable, Equatable, Hashable {
     var bass: Int?
     var flats: Bool
 
+    enum CodingKeys: String, CodingKey {
+        case root, quality, bass, flats
+    }
+
     init(root: Int, quality: ChordQuality = .maj, bass: Int? = nil, flats: Bool = false) {
         self.root = ((root % 12) + 12) % 12
         self.quality = quality
@@ -218,5 +222,16 @@ struct Chord: Codable, Equatable, Hashable {
         if rootNote.sharp || bassSharp { flats = false }
         if rootNote.flat || bassFlat { if !(rootNote.sharp || bassSharp) { flats = true } }
         return Chord(root: rootNote.pitchClass, quality: quality, bass: bassPC, flats: flats)
+    }
+}
+
+extension Chord {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let r = try c.decode(Int.self, forKey: .root)
+        let q: ChordQuality = try c.value(.quality, or: ChordQuality.maj)
+        let b = try c.decodeIfPresent(Int.self, forKey: .bass)
+        let f: Bool = try c.value(.flats, or: false)
+        self.init(root: r, quality: q, bass: b, flats: f)
     }
 }

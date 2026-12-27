@@ -178,3 +178,163 @@ final class LoudnessTests: XCTestCase {
         XCTAssertEqual(after, -14.0, accuracy: 0.05)
     }
 }
+
+final class StreamingLoudnessTests: XCTestCase {
+    private func sine(freq: Double, amplitude: Double, seconds: Double, phase: Double = 0, sampleRate: Double = 48000) -> [Float] {
+        let n = Int(seconds * sampleRate)
+        return (0..<n).map { Float(amplitude * sin(2.0 * Double.pi * freq * Double($0) / sampleRate + phase)) }
+    }
+
+    /// Deterministic noise in -amplitude...amplitude.
+    private func noise(count: Int, amplitude: Float, seed: UInt64) -> [Float] {
+        var state = seed
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let u = Float(Double(state >> 11) / Double(1 << 53))
+            out[i] = (u * 2 - 1) * amplitude
+        }
+        return out
+    }
+
+    private func meter(_ channels: [[Float]], chunk: Int) -> Double? {
+        var m = LoudnessMeter(channelCount: channels.count, sampleRate: 48000)
+        let n = channels[0].count
+        var pos = 0
+        while pos < n {
+            let end = min(n, pos + chunk)
+            m.process(channels.map { Array($0[pos..<end]) })
+            pos = end
+        }
+        return m.integratedLUFS
+    }
+
+    private func limit(_ channels: [[Float]], chunk: Int, ceilingDB: Double, preGain: Float = 1) -> [[Float]] {
+        let lim = StreamingLimiter(channelCount: channels.count, sampleRate: 48000, ceilingDB: ceilingDB, preGain: preGain)
+        var out = [[Float]](repeating: [], count: channels.count)
+        let n = channels[0].count
+        var pos = 0
+        while pos < n {
+            let end = min(n, pos + chunk)
+            let got = lim.process(channels.map { Array($0[pos..<end]) })
+            for c in 0..<channels.count { out[c] += got[c] }
+            pos = end
+        }
+        let tail = lim.finish()
+        for c in 0..<channels.count { out[c] += tail[c] }
+        return out
+    }
+
+    private func streamingTruePeak(_ channels: [[Float]]) -> Float {
+        let m = TruePeakMeter(channelCount: channels.count)
+        m.process(channels)
+        m.finish()
+        return m.peak
+    }
+
+    func testStreamingMeterMatchesBatch() throws {
+        let loud = sine(freq: 1000, amplitude: Loudness.linear(fromDB: -12), seconds: 4)
+        let quiet = sine(freq: 300, amplitude: Loudness.linear(fromDB: -40), seconds: 3)
+        let left = loud + quiet + noise(count: 48000, amplitude: 0.2, seed: 1)
+        let right = sine(freq: 500, amplitude: 0.3, seconds: 8.0 + 1.0 / 3.0)
+        let r = Array(right[0..<left.count])
+        let batch = try XCTUnwrap(Loudness.integratedLUFS(channels: [left, r], sampleRate: 48000))
+        for chunk in [7, 1000, 4096, 48000, left.count] {
+            let streamed = try XCTUnwrap(meter([left, r], chunk: chunk), "chunk \(chunk)")
+            XCTAssertEqual(streamed, batch, accuracy: 1e-9, "chunk \(chunk)")
+        }
+    }
+
+    func testStreamingMeterSilenceAndShort() {
+        XCTAssertNil(meter([[Float](repeating: 0, count: 48000 * 2)], chunk: 4096))
+        XCTAssertNil(meter([[0.5, -0.5, 0.25]], chunk: 2))
+        // Exactly 399 ms is too short for one gating block.
+        XCTAssertNil(meter([sine(freq: 1000, amplitude: 0.5, seconds: 0.399)], chunk: 1000))
+    }
+
+    func testStreamingMeterSineLevel() throws {
+        let s = sine(freq: 1000, amplitude: Loudness.linear(fromDB: -3.0), seconds: 6)
+        let lufs = try XCTUnwrap(meter([s, s], chunk: 4096))
+        XCTAssertEqual(lufs, -3.0, accuracy: 0.3)
+    }
+
+    func testTruePeakMeterFindsIntersamplePeak() {
+        // fs/4 sine sampled half way between peaks: every sample is 0.707, the true peak is 1.0.
+        var x = [Float](repeating: 0, count: 4800)
+        for i in 0..<x.count { x[i] = Float(sin(2.0 * Double.pi * 12000.0 * Double(i) / 48000.0 + Double.pi / 4)) }
+        let sp = x.map { abs($0) }.max() ?? 0
+        let tp = streamingTruePeak([x])
+        XCTAssertGreaterThan(tp, sp * 1.2)
+        XCTAssertEqual(Double(tp), 1.0, accuracy: 0.06)
+    }
+
+    func testTruePeakMeterChunkedEqualsWhole() {
+        let a = noise(count: 30000, amplitude: 0.8, seed: 7)
+        let whole = streamingTruePeak([a])
+        let m = TruePeakMeter(channelCount: 1)
+        var pos = 0
+        while pos < a.count {
+            let end = min(a.count, pos + 777)
+            m.process([Array(a[pos..<end])])
+            pos = end
+        }
+        m.finish()
+        XCTAssertEqual(m.peak, whole)
+    }
+
+    func testLimiterHonoursTruePeakCeiling() {
+        let input = [sine(freq: 220, amplitude: 2.0, seconds: 1), sine(freq: 330, amplitude: 1.5, seconds: 1)]
+        let out = limit(input, chunk: 1000, ceilingDB: -1.0)
+        XCTAssertEqual(out[0].count, input[0].count)
+        XCTAssertEqual(out[1].count, input[1].count)
+        let ceil = Float(Loudness.linear(fromDB: -1.0))
+        XCTAssertLessThanOrEqual(Loudness.samplePeak(channels: out), ceil)
+        XCTAssertLessThanOrEqual(streamingTruePeak(out), ceil * 1.0001)
+        XCTAssertGreaterThan(Loudness.samplePeak(channels: out), ceil * 0.8)   // not crushed to nothing
+    }
+
+    func testLimiterHighFrequencyAndNoiseWithPreGain() {
+        let n = 24000
+        let hf = sine(freq: 11000, amplitude: 0.35, seconds: Double(n) / 48000, phase: 0.3)
+        let nz = noise(count: n, amplitude: 0.15, seed: 42)
+        let input = [hf, nz]
+        let out = limit(input, chunk: 4096, ceilingDB: -1.5, preGain: Float(Loudness.linear(fromDB: 12)))
+        let ceil = Float(Loudness.linear(fromDB: -1.5))
+        XCTAssertEqual(out[0].count, n)
+        XCTAssertLessThanOrEqual(Loudness.samplePeak(channels: out), ceil)
+        XCTAssertLessThanOrEqual(streamingTruePeak(out), ceil * 1.0001)
+    }
+
+    func testLimiterLeavesQuietSignalUnchanged() {
+        let original = sine(freq: 440, amplitude: 0.3, seconds: 1)
+        let out = limit([original], chunk: 999, ceilingDB: -1.0)
+        XCTAssertEqual(out[0], original)
+    }
+
+    func testLimiterOutputDoesNotDependOnChunkSize() {
+        let input = [sine(freq: 150, amplitude: 1.8, seconds: 0.5), noise(count: 24000, amplitude: 1.2, seed: 3)]
+        let a = limit(input, chunk: 64, ceilingDB: -1.0)
+        let b = limit(input, chunk: 4096, ceilingDB: -1.0)
+        let c = limit(input, chunk: 24000, ceilingDB: -1.0)
+        XCTAssertEqual(a, b)
+        XCTAssertEqual(b, c)
+    }
+
+    func testLimiterIsDelayCompensated() {
+        // A single click must come out at the same sample index it went in.
+        var x = [Float](repeating: 0, count: 2000)
+        x[700] = 0.5
+        let out = limit([x], chunk: 128, ceilingDB: -1.0)
+        XCTAssertEqual(out[0], x)
+    }
+
+    func testNormaliseThenLimitReachesTarget() throws {
+        let tone = sine(freq: 220, amplitude: 0.02, seconds: 6)
+        let input = [tone, tone]
+        let before = try XCTUnwrap(meter(input, chunk: 4096))
+        let gain = Float(Loudness.linear(fromDB: -14.0 - before))
+        let out = limit(input, chunk: 4096, ceilingDB: -1.0, preGain: gain)
+        let after = try XCTUnwrap(meter(out, chunk: 4096))
+        XCTAssertEqual(after, -14.0, accuracy: 0.05)
+    }
+}

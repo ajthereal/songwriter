@@ -37,7 +37,7 @@ struct BounceSheet: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Everything is rendered on this device. The mix is normalised to about \u{2212}14 LUFS with a true peak ceiling of \u{2212}1 dB.")
+                    Text("Everything is rendered on this device. The mix is normalised to about \u{2212}14 LUFS with a true peak ceiling of \u{2212}1 dB (\u{2212}1.5 dB for the M4A). Stems are not normalised.")
                         .font(Theme.serifItalic(15)).foregroundColor(Theme.ink2)
                     group("Audio") {
                         toggleRow("Song mix, WAV (24 bit, 48 kHz)", $wantWAV)
@@ -70,8 +70,9 @@ struct BounceSheet: View {
                         }
                     }
                     if let r = report {
-                        Text(String(format: "Loudness %.1f LUFS (was %.1f before normalising), true peak %.1f dB, length %.0f s", r.lufsAfter, r.lufsBefore, r.truePeakDB, r.seconds))
+                        Text(r.summary)
                             .font(Theme.serifItalic(14)).foregroundColor(Theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if !files.isEmpty && !busy {
                         resultList
@@ -180,24 +181,13 @@ struct BounceSheet: View {
 
                 if opts.wav || opts.m4a {
                     setStatus("Rendering the mix", 0.02)
-                    let rendered = try Bouncer.render(song: song, audioDir: audioDir, only: nil,
-                                                      progress: { p in setStatus("Rendering the mix", 0.02 + p * 0.5) },
-                                                      isCancelled: { newToken.cancelled })
-                    setStatus("Measuring loudness", 0.55)
-                    let (norm, r) = try Bouncer.normalise(rendered)
-                    rep = r
-                    if opts.wav {
-                        setStatus("Writing WAV", 0.6)
-                        let url = out.appendingPathComponent("\(name).wav")
-                        try Bouncer.writeWAV24(norm, to: url)
-                        produced.append(url)
-                    }
-                    if opts.m4a {
-                        setStatus("Writing M4A", 0.68)
-                        let url = out.appendingPathComponent("\(name).m4a")
-                        try Bouncer.writeM4A(norm, to: url)
-                        produced.append(url)
-                    }
+                    let wavURL: URL? = opts.wav ? out.appendingPathComponent("\(name).wav") : nil
+                    let m4aURL: URL? = opts.m4a ? out.appendingPathComponent("\(name).m4a") : nil
+                    rep = try Bouncer.bounceMix(song: song, audioDir: audioDir, wavURL: wavURL, m4aURL: m4aURL,
+                                                progress: { text, p in setStatus(text, 0.02 + p * 0.66) },
+                                                isCancelled: { newToken.cancelled })
+                    if let u = wavURL { produced.append(u) }
+                    if let u = m4aURL { produced.append(u) }
                 }
                 if opts.stems {
                     let stemTracks = song.tracks.filter { t in
@@ -207,11 +197,13 @@ struct BounceSheet: View {
                     }
                     for (i, t) in stemTracks.enumerated() {
                         let base = 0.7 + 0.2 * Double(i) / Double(max(1, stemTracks.count))
-                        setStatus("Rendering stem \(i + 1) of \(stemTracks.count): \(t.name)", base)
-                        let stem = try Bouncer.render(song: song, audioDir: audioDir, only: t.id, progress: { _ in },
-                                                      isCancelled: { newToken.cancelled })
+                        let span = 0.2 / Double(max(1, stemTracks.count))
+                        let label = "Rendering stem \(i + 1) of \(stemTracks.count): \(t.name)"
+                        setStatus(label, base)
                         let url = out.appendingPathComponent("\(name) - \(i + 1) \(safeName(t.name)).wav")
-                        try Bouncer.writeWAV24(stem, to: url)
+                        try Bouncer.bounceStem(song: song, audioDir: audioDir, trackID: t.id, to: url,
+                                               progress: { p in setStatus(label, base + p * span) },
+                                               isCancelled: { newToken.cancelled })
                         produced.append(url)
                     }
                     if stemTracks.isEmpty {

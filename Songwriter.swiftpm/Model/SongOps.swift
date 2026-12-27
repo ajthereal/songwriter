@@ -121,9 +121,10 @@ extension Song {
         return out
     }
 
-    /// Replaces the section list and moves chords and regions along with their sections.
-    /// - Parameter clip: trim regions that spill past the end of their (resized) section.
-    mutating func replaceSections(_ newSectionsRaw: [SongSection], clip: Bool = false) {
+    /// Replaces the section list and moves chords and regions along with the section each one starts in.
+    /// Chords that land past the end of their (shortened) section are dropped; regions keep their length.
+    /// To remove bars, cut the region content first (see `cutRegions(from:to:)`), as delete and resize do.
+    mutating func replaceSections(_ newSectionsRaw: [SongSection]) {
         let bpb = beatsPerBar
         let old = sections
         let new = Song.normalized(newSectionsRaw)
@@ -161,11 +162,8 @@ extension Song {
             for r in tracks[ti].regions {
                 guard let m = map(r.startBeat) else { continue }
                 var nr = r
-                nr.startBeat = m.start
-                if clip && nr.endBeat > m.limit + 1e-9 {
-                    nr = Song.clipped(nr, toLength: m.limit - nr.startBeat)
-                }
-                if nr.lengthBeats > 1e-6 { regions.append(nr) }
+                nr.startBeat = max(0, m.start)
+                if nr.lengthBeats > 1e-6 && nr.startBeat.isFinite { regions.append(nr) }
             }
             tracks[ti].regions = regions.sorted { $0.startBeat < $1.startBeat }
         }
@@ -200,8 +198,18 @@ extension Song {
         return s.id
     }
 
+    /// Removes the region content in an absolute beat range on every track (regions are split at the edges).
+    /// Nothing moves; use before a relayout that closes the gap.
+    mutating func cutRegions(from: Double, to: Double) {
+        guard to - from > 1e-6 else { return }
+        for t in tracks { clearRange(trackID: t.id, from: from, to: to) }
+    }
+
+    /// Deletes a section with its chords. Region content inside the section is removed; parts of regions that
+    /// stick out of it are kept, and everything after the section moves up to close the gap.
     mutating func deleteSection(id: UUID) {
-        guard sections.count > 1 else { return }
+        guard sections.count > 1, let s = section(withID: id) else { return }
+        cutRegions(from: barStartBeat(s.startBar), to: barStartBeat(s.endBar))
         replaceSections(sections.filter { $0.id != id })
     }
 
@@ -211,11 +219,19 @@ extension Song {
         if let l = letter { sections[i].letter = l }
     }
 
+    /// Changes a section's length. Shortening removes its last bars (chords and region content in them);
+    /// regions elsewhere, including parts that continue past the section, keep their length and move with the song.
     mutating func resizeSection(id: UUID, bars: Int) {
         guard let i = sections.firstIndex(where: { $0.id == id }) else { return }
+        let old = sections[i]
+        let newBars = max(1, min(bars, 64))
+        if newBars == old.lengthBars { return }
+        if newBars < old.lengthBars {
+            cutRegions(from: barStartBeat(old.startBar + newBars), to: barStartBeat(old.endBar))
+        }
         var list = sections
-        list[i].lengthBars = max(1, min(bars, 64))
-        replaceSections(list, clip: true)
+        list[i].lengthBars = newBars
+        replaceSections(list)
     }
 
     /// Moves the section at `from` so it ends up at index `to` (index in the resulting array).
@@ -236,6 +252,7 @@ extension Song {
         let original = sections[i]
         var copy = original
         copy.id = UUID()
+        copy.name = Song.nextSectionName(original.name, existing: sections.map { $0.name })
         var list = sections
         list.insert(copy, at: i + 1)
         replaceSections(list)
@@ -253,15 +270,47 @@ extension Song {
         chords.sort { $0.startBeat < $1.startBeat }
         for ti in tracks.indices {
             var extra: [Region] = []
+            var copiedFrom: [(copy: UUID, original: UUID)] = []
             for r in tracks[ti].regions where r.startBeat >= oStart - 1e-9 && r.startBeat < oEnd - 1e-9 {
                 var nr = r.copyWithNewIDs()
                 nr.startBeat += shift
                 extra.append(nr)
+                if r.kind == .audio && r.endBeat > oEnd + 1e-6 { copiedFrom.append((copy: nr.id, original: r.id)) }
             }
             tracks[ti].regions.append(contentsOf: extra)
             tracks[ti].regions.sort { $0.startBeat < $1.startBeat }
+            // An audio region that ran past the original section would now play over its own copy: the copy wins.
+            let trackID = tracks[ti].id
+            for pair in copiedFrom {
+                resolveAudioOverlaps(trackID: trackID, keeping: pair.copy, only: [pair.original])
+            }
         }
         return copy.id
+    }
+
+    /// "Verse" -> "Verse 2", "Verse 2" -> "Verse 3", skipping names already used.
+    static func nextSectionName(_ name: String, existing: [String]) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        var base = trimmed
+        var n = 1
+        if let space = trimmed.lastIndex(of: " ") {
+            let tail = String(trimmed[trimmed.index(after: space)...])
+            let head = String(trimmed[..<space]).trimmingCharacters(in: .whitespaces)
+            if let k = Int(tail), k >= 0, !head.isEmpty {
+                base = head
+                n = k
+            }
+        }
+        if base.isEmpty { base = "Section" }
+        let used = Set(existing.map { $0.trimmingCharacters(in: .whitespaces) })
+        var candidate = "\(base) \(n + 1)"
+        var guardCount = 0
+        while used.contains(candidate) && guardCount < 1000 {
+            n += 1
+            guardCount += 1
+            candidate = "\(base) \(n + 1)"
+        }
+        return candidate
     }
 }
 
@@ -269,6 +318,8 @@ extension Song {
 
 extension Song {
     /// Changes the time signature and rescales positions so every bar stays at the same bar number.
+    /// MIDI content is rescaled with its bars. Audio regions keep their length in beats, because a beat is
+    /// always a quarter note at the song tempo, so the recording keeps its real-time length and is not cut.
     mutating func setTimeSignature(_ new: TimeSignature) {
         let oldBPB = beatsPerBar
         let newBPB = new.beatsPerBar
@@ -281,6 +332,7 @@ extension Song {
         for ti in tracks.indices {
             for ri in tracks[ti].regions.indices {
                 tracks[ti].regions[ri].startBeat *= f
+                if tracks[ti].regions[ri].kind == .audio { continue }
                 tracks[ti].regions[ri].lengthBeats *= f
                 for ni in tracks[ti].regions[ri].notes.indices {
                     tracks[ti].regions[ri].notes[ni].start *= f
@@ -292,6 +344,24 @@ extension Song {
             }
         }
         timeSignature = new
+    }
+
+    /// Changes the tempo (clamped to 40...240). Everything stays at the same bar and beat. Audio regions keep
+    /// their real-time length (there is no time-stretch), so their length in beats is rescaled.
+    /// Call this instead of assigning `tempo` directly.
+    mutating func setTempo(_ newTempo: Double) {
+        guard newTempo.isFinite else { return }
+        let target = min(max(newTempo, 40), 240)
+        let oldSPB = secondsPerBeat
+        tempo = target
+        let newSPB = secondsPerBeat
+        guard abs(oldSPB - newSPB) > 1e-12, newSPB > 0 else { return }
+        let f = oldSPB / newSPB
+        for ti in tracks.indices {
+            for ri in tracks[ti].regions.indices where tracks[ti].regions[ri].kind == .audio {
+                tracks[ti].regions[ri].lengthBeats *= f
+            }
+        }
     }
 }
 
@@ -344,7 +414,11 @@ extension Song {
             left.notes = leftNotes
             right.notes = rightNotes.sorted { $0.start < $1.start }
             left.pedal = r.pedal.filter { $0.beat < local }
-            right.pedal = r.pedal.filter { $0.beat >= local }.map { PedalEvent(beat: $0.beat - local, down: $0.down) }
+            var rightPedal = r.pedal.filter { $0.beat >= local }.map { PedalEvent(beat: $0.beat - local, down: $0.down) }
+            if Region.pedalIsDown(r.pedal, before: local) && !rightPedal.contains(where: { abs($0.beat) < 1e-9 }) {
+                rightPedal.insert(PedalEvent(beat: 0, down: true), at: 0)
+            }
+            right.pedal = rightPedal
         } else {
             right.audioOffset = r.audioOffset + local * secondsPerBeat
         }
@@ -362,6 +436,7 @@ extension Song {
         if r.kind == .audio { copy.audioOffset = r.audioOffset }
         tracks[ti].regions.append(copy)
         tracks[ti].regions.sort { $0.startBeat < $1.startBeat }
+        if r.kind == .audio { resolveAudioOverlaps(trackID: trackID, keeping: copy.id) }
         return copy.id
     }
 
@@ -372,8 +447,44 @@ extension Song {
             var copy = r.copyWithNewIDs()
             copy.startBeat = r.startBeat + Double(k) * r.lengthBeats
             tracks[ti].regions.append(copy)
+            if r.kind == .audio { resolveAudioOverlaps(trackID: trackID, keeping: copy.id) }
         }
         tracks[ti].regions.sort { $0.startBeat < $1.startBeat }
+    }
+
+    /// On an audio track only one region can sound at a time: the given region wins and the parts of other
+    /// audio regions under it are removed (they are trimmed or split around it, like placing a region in Logic).
+    /// Call after a region was moved, duplicated or looped. MIDI regions are left alone (they may overlap).
+    /// - Parameter only: when given, only these regions are trimmed.
+    mutating func resolveAudioOverlaps(trackID: UUID, keeping regionID: UUID, only: Set<UUID>? = nil) {
+        guard let ti = trackIndex(trackID),
+              let w = tracks[ti].regions.first(where: { $0.id == regionID }), w.kind == .audio else { return }
+        let a = w.startBeat
+        let b = w.endBeat
+        let spb = secondsPerBeat
+        let eps = 1e-6
+        var out: [Region] = []
+        for r in tracks[ti].regions {
+            if r.id == w.id || r.kind != .audio || r.endBeat <= a + eps || r.startBeat >= b - eps
+                || !(only?.contains(r.id) ?? true) {
+                out.append(r)
+                continue
+            }
+            let hasLeft = r.startBeat < a - eps
+            if hasLeft {
+                var left = r
+                left.lengthBeats = a - r.startBeat
+                out.append(left)
+            }
+            if r.endBeat > b + eps {
+                var right = hasLeft ? r.copyWithNewIDs() : r
+                right.startBeat = b
+                right.lengthBeats = r.endBeat - b
+                right.audioOffset = r.audioOffset + (b - r.startBeat) * spb
+                out.append(right)
+            }
+        }
+        tracks[ti].regions = out.sorted { $0.startBeat < $1.startBeat }
     }
 
     /// Makes room on a track: regions are split at the range edges and anything inside the range is removed.
@@ -427,6 +538,20 @@ enum Quantizer {
 // MARK: - Region trimming
 
 extension Region {
+    /// Whether the sustain pedal is held at `beat`, judging by the events strictly before it
+    /// (the latest one wins; for equal beats the later event in the list wins).
+    static func pedalIsDown(_ events: [PedalEvent], before beat: Double) -> Bool {
+        var down = false
+        var latest = -Double.greatestFiniteMagnitude
+        for p in events where p.beat < beat {
+            if p.beat >= latest {
+                latest = p.beat
+                down = p.down
+            }
+        }
+        return down
+    }
+
     /// Moves the start edge by `delta` beats (positive shortens). Notes keep their absolute positions.
     mutating func trimStart(by delta: Double, secondsPerBeat: Double, minLength: Double = 0.25) {
         var d = delta
@@ -456,10 +581,15 @@ extension Region {
                 out.append(m)
             }
             notes = out
-            pedal = pedal.compactMap { p in
+            let wasDown = d > 0 && Region.pedalIsDown(pedal, before: d)
+            var kept: [PedalEvent] = pedal.compactMap { p in
                 let b = p.beat - d
                 return b >= 0 ? PedalEvent(beat: b, down: p.down) : nil
             }
+            if wasDown && !kept.contains(where: { abs($0.beat) < 1e-9 }) {
+                kept.insert(PedalEvent(beat: 0, down: true), at: 0)
+            }
+            pedal = kept
         }
     }
 

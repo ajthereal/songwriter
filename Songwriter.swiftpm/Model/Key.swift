@@ -4,6 +4,10 @@ struct TimeSignature: Codable, Equatable, Hashable {
     var numerator: Int
     var denominator: Int
 
+    enum CodingKeys: String, CodingKey {
+        case numerator, denominator
+    }
+
     static let fourFour = TimeSignature(numerator: 4, denominator: 4)
     static let threeFour = TimeSignature(numerator: 3, denominator: 4)
     static let sixEight = TimeSignature(numerator: 6, denominator: 8)
@@ -27,6 +31,10 @@ struct SongKey: Codable, Equatable, Hashable {
     var root: Int
     var minor: Bool
 
+    enum CodingKeys: String, CodingKey {
+        case root, minor
+    }
+
     init(root: Int, minor: Bool = false) {
         self.root = ((root % 12) + 12) % 12
         self.minor = minor
@@ -45,7 +53,24 @@ struct SongKey: Codable, Equatable, Hashable {
     /// Whether chords in this key are spelled with flats.
     var usesFlats: Bool {
         let relativeMajor = minor ? (root + 3) % 12 : root
+        if minor && relativeMajor == 6 { return true }   // Eb minor (relative Gb major)
         return [5, 10, 3, 8, 1].contains(relativeMajor)
+    }
+
+    /// Whether a chord with this root should be spelled with flats in this key.
+    /// Diatonic roots follow the key; borrowed bII, bIII, bVI and bVII are always flat;
+    /// #IV and the leading tone are always sharp (or natural).
+    func spellsWithFlats(root pc: Int) -> Bool {
+        let iv = (((pc - root) % 12) + 12) % 12
+        if iv == 6 || iv == 11 { return false }
+        if iv == 1 { return true }
+        if !minor && (iv == 3 || iv == 8 || iv == 10) { return true }
+        return usesFlats
+    }
+
+    /// A chord spelled for this key (see `spellsWithFlats(root:)`).
+    func spelledChord(root pc: Int, quality: ChordQuality = .maj, bass: Int? = nil) -> Chord {
+        Chord(root: pc, quality: quality, bass: bass, flats: spellsWithFlats(root: pc))
     }
 
     var tonicName: String {
@@ -66,7 +91,7 @@ struct SongKey: Codable, Equatable, Hashable {
             : [.maj, .m, .m, .maj, .maj, .m, .dim]
         var out: [DiatonicChord] = []
         for i in 0..<7 {
-            let c = Chord(root: root + scale[i], quality: qualities[i], bass: nil, flats: usesFlats)
+            let c = spelledChord(root: root + scale[i], quality: qualities[i])
             out.append(DiatonicChord(label: numerals[i], chord: c))
         }
         return out
@@ -76,11 +101,33 @@ struct SongKey: Codable, Equatable, Hashable {
     func chordPad() -> [DiatonicChord] {
         var out = diatonicChords()
         if minor {
-            out.append(DiatonicChord(label: "V", chord: Chord(root: root + 7, quality: .maj, flats: usesFlats)))
+            out.append(DiatonicChord(label: "V", chord: spelledChord(root: root + 7)))
         } else {
-            out.append(DiatonicChord(label: "\u{266D}VII", chord: Chord(root: root + 10, quality: .maj, flats: usesFlats)))
+            out.append(DiatonicChord(label: "\u{266D}VII", chord: spelledChord(root: root + 10)))
         }
-        out.append(DiatonicChord(label: "V/V", chord: Chord(root: root + 2, quality: .maj, flats: usesFlats)))
+        out.append(DiatonicChord(label: "V/V", chord: spelledChord(root: root + 2)))
         return out
+    }
+}
+
+extension TimeSignature {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let n: Int = try c.value(.numerator, or: 4)
+        let d: Int = try c.value(.denominator, or: 4)
+        if n >= 1 && n <= 32 && [1, 2, 4, 8, 16].contains(d) {
+            self.init(numerator: n, denominator: d)
+        } else {
+            self.init(numerator: 4, denominator: 4)
+        }
+    }
+}
+
+extension SongKey {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let r: Int = try c.value(.root, or: 0)
+        let m: Bool = try c.value(.minor, or: false)
+        self.init(root: r, minor: m)
     }
 }

@@ -58,6 +58,11 @@ struct PlayRequest {
     var recordAudioTrack: UUID?
     var recordMIDI: Bool
     var latencySeconds: Double
+    /// Chosen by the caller for every play request and echoed in the StopResult,
+    /// so a result that arrives after a newer play request can be recognised as stale.
+    var generation: Int = 0
+    /// The track a recording goes to (audio or instrument). Echoed in the StopResult.
+    var recordTrackID: UUID? = nil
 }
 
 struct StopResult {
@@ -76,6 +81,11 @@ struct StopResult {
     var recordedMIDI: Bool
     var latencySeconds: Double
     var wasRecordingAudio: Bool
+    var generation: Int = 0
+    var recordTrackID: UUID? = nil
+
+    /// True when this stop ended a recording whose take must be committed.
+    var hasRecording: Bool { wasRecordingAudio || recordedMIDI }
 }
 
 private struct SchedEvent {
@@ -90,6 +100,7 @@ private struct SchedTrack {
     var id: UUID
     var sampler: AVAudioUnitSampler?
     var audible: Bool
+    var midiBlock: AUScheduleMIDIEventBlock?
 }
 
 private struct StructureItem: Equatable {
@@ -98,10 +109,27 @@ private struct StructureItem: Equatable {
     var instrument: InstrumentKind
 }
 
+/// A recorded MIDI message: `x` is the unrolled transport position, `beat` the folded song beat.
+private struct MIDIRec {
+    var x: Double
+    var beat: Double
+    var pitch: Int
+    var vel: Int
+    var on: Bool
+}
+
 /// Live audio engine: graph, transport, MIDI and audio scheduling, metronome and recording.
 final class AudioEngine {
     /// Called on the main thread whenever the transport stops (user, end of song, or error).
     var onStopped: ((StopResult) -> Void)?
+
+    /// `AUEventSampleTimeImmediate` (0xffffffff00000000), spelled out so it does not depend on macro import.
+    private static let immediateSampleTime = Int64(bitPattern: UInt64(0xFFFF_FFFF_0000_0000))
+    /// Apple allows adding an offset of less than 4096 frames to the immediate sample time.
+    private static let maxEventOffset: Double = 4000
+    /// Gain after the live master limiter (about -1 dB). Apple's PeakLimiter limits sample peaks at 0 dBFS;
+    /// it is not a true-peak limiter, so this only keeps the live mix a little under full scale.
+    private static let masterTrim: Float = 0.89
 
     private let q = DispatchQueue(label: "com.ajthereal.songwriter.audio", qos: .userInteractive)
     private let engine = AVAudioEngine()
@@ -111,6 +139,8 @@ final class AudioEngine {
     private var accentBuffer: AVAudioPCMBuffer?
     private let recorder = AudioRecorder()
     private let audioDir: URL
+    /// Entered for every stop result that is still being delivered (recorded takes are written first).
+    private let finishGroup = DispatchGroup()
 
     // Shared state guarded by `lock`.
     private let lock = NSLock()
@@ -121,8 +151,10 @@ final class AudioEngine {
         var liveSampler: AVAudioUnitSampler?
         var liveTrackID: UUID?
         var midiRecording = false
-        var midiEvents: [(beat: Double, pitch: Int, vel: Int, on: Bool)] = []
+        var midiEvents: [MIDIRec] = []
         var pedalEvents: [(beat: Double, down: Bool)] = []
+        /// Seconds subtracted from incoming MIDI times so recorded notes line up with what the player heard.
+        var midiLatency: Double = 0
     }
 
     // Queue confined state.
@@ -142,10 +174,19 @@ final class AudioEngine {
     private var fileCache: [String: AVAudioFile] = [:]
     private var reportedFiles = Set<String>()
     private var inputConnected = false
+    private var connectedInputFormat: AVAudioFormat?
+    private var inputArmed = false
     private var softwareMonitoring = false
     private var recordingAudioTrack: UUID?
     private var finishing = false
     private var configObserver: NSObjectProtocol?
+    private var shutDown = false
+    /// Host time of the latest MIDI event handed to a sampler ahead of time.
+    private var queuedUntilHost: Double = 0
+    private var midiLookAhead: Double = 0.04
+    /// The end of a recording waits a moment for the latency tail; a new take forces it to finish first.
+    private var pendingRecordingEnd: (() -> Void)?
+    private var pendingRecordingEndID = 0
 
     init(projectAudioDir: URL) {
         audioDir = projectAudioDir
@@ -166,13 +207,45 @@ final class AudioEngine {
         if engine.isRunning { engine.stop() }
     }
 
-    /// Stops everything synchronously (used when a project is closed).
+    /// Stops everything synchronously. Call `finishAll` first so a running take is committed.
     func shutdown() {
         q.sync {
+            // A take that is still recording is never dropped: stopTransport delivers it through onStopped.
             if self.isPlaying { self.stopTransport(notify: false) }
+            self.runPendingRecordingEnd()
             if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
             self.allNotesOff()
             if self.engine.isRunning { self.engine.stop() }
+            self.shutDown = true
+        }
+    }
+
+    /// Stops the transport (committing a running take) and calls `completion` on the main thread once every
+    /// recorded take has been written and delivered. The result of this stop goes to `completion`,
+    /// not to `onStopped`; it is nil when nothing was playing. Earlier stops still go to `onStopped`.
+    func finishAll(completion: @escaping (StopResult?) -> Void) {
+        finish(touchNodes: true, completion: completion)
+    }
+
+    /// Like `finishAll`, for after the media services were reset: the old audio objects are not touched,
+    /// the take written so far is still delivered, and this engine accepts no more work.
+    func abandonAfterMediaReset(completion: @escaping (StopResult?) -> Void) {
+        finish(touchNodes: false, completion: completion)
+    }
+
+    private func finish(touchNodes: Bool, completion: @escaping (StopResult?) -> Void) {
+        q.async {
+            var captured: StopResult? = nil
+            if !touchNodes {
+                self.shutDown = true
+                self.timer?.cancel()
+                self.timer = nil
+            }
+            if self.isPlaying {
+                self.stopTransport(notify: true, deliver: { r in captured = r }, touchNodes: touchNodes)
+            }
+            self.runPendingRecordingEnd()
+            self.finishGroup.notify(queue: .main) { completion(captured) }
         }
     }
 
@@ -216,6 +289,50 @@ final class AudioEngine {
         q.async { self.metroPlayer.volume = max(0, min(1, v)) }
     }
 
+    /// Which input channel (0-based) is recorded and metered. Clamped to the channels the input has.
+    func setInputChannel(_ channel: Int) {
+        recorder.inputChannel = channel
+    }
+
+    /// Changes the cycle while playing. Ignored while recording (the loop of a take stays fixed)
+    /// and when stopped (the next play request carries the cycle).
+    func setLoop(_ cycle: ClosedRange<Double>?) {
+        q.async {
+            guard !self.shutDown, self.isPlaying, !self.isRecordingAnything, var req = self.request else { return }
+            var wanted = cycle
+            if let c = wanted, c.upperBound - c.lowerBound <= 0.01 { wanted = nil }
+            if req.cycle == wanted { return }
+            req.cycle = wanted
+            self.restartFromCurrentPosition(req)
+        }
+    }
+
+    /// Re-attaches the input after an audio route change so the armed track's meter keeps working.
+    func audioRouteChanged() {
+        q.async {
+            guard !self.shutDown, self.inputArmed, self.recordingAudioTrack == nil, self.pendingRecordingEnd == nil else { return }
+            if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
+            self.restoreInputIfArmed()
+        }
+    }
+
+    /// Restarts the engine after an interruption (phone call, another app) has ended.
+    func resumeAfterInterruption() {
+        q.async {
+            guard !self.shutDown else { return }
+            do {
+                try self.startEngineIfNeeded()
+            } catch {
+                ErrorCenter.report(error, while: "restart audio after the interruption")
+                return
+            }
+            if self.inputArmed && self.recordingAudioTrack == nil {
+                if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
+                self.restoreInputIfArmed()
+            }
+        }
+    }
+
     var isPlaying: Bool { lock.sync { shared.playing } }
 
     /// Current song position in beats, or nil when stopped. Negative values mean count-in.
@@ -242,39 +359,52 @@ final class AudioEngine {
 
     // MARK: Live notes
 
-    func liveNoteOn(_ pitch: Int, velocity: Int) {
+    /// - Parameter hostTime: when the key was played, in host seconds (0 = now).
+    func liveNoteOn(_ pitch: Int, velocity: Int, hostTime: Double = 0) {
         let s = lock.sync { shared.liveSampler }
         s?.startNote(UInt8(max(0, min(127, pitch))), withVelocity: UInt8(max(1, min(127, velocity))), onChannel: 0)
-        recordLive(pitch: pitch, vel: velocity, on: true)
+        recordLive(pitch: pitch, vel: velocity, on: true, hostTime: hostTime)
     }
 
-    func liveNoteOff(_ pitch: Int) {
+    func liveNoteOff(_ pitch: Int, hostTime: Double = 0) {
         let s = lock.sync { shared.liveSampler }
         s?.stopNote(UInt8(max(0, min(127, pitch))), onChannel: 0)
-        recordLive(pitch: pitch, vel: 0, on: false)
+        recordLive(pitch: pitch, vel: 0, on: false, hostTime: hostTime)
     }
 
-    func liveSustain(_ down: Bool) {
+    func liveSustain(_ down: Bool, hostTime: Double = 0) {
         let s = lock.sync { shared.liveSampler }
         s?.sendController(64, withValue: down ? 127 : 0, onChannel: 0)
-        if let beat = currentBeat() {
-            lock.sync {
-                if shared.midiRecording { shared.pedalEvents.append((beat, down)) }
-            }
+        lock.sync { () -> Void in
+            guard shared.playing, shared.midiRecording else { return }
+            let tl = shared.timeline
+            let x = stampX(tl, hostTime: hostTime, latency: shared.midiLatency)
+            shared.pedalEvents.append((tl.fold(x).beat, down))
         }
     }
 
-    private func recordLive(pitch: Int, vel: Int, on: Bool) {
-        guard let beat = currentBeat() else { return }
-        lock.sync {
-            if shared.midiRecording { shared.midiEvents.append((beat, pitch, vel, on)) }
+    /// Unrolled transport position for an incoming event. Call with `lock` held.
+    private func stampX(_ tl: Timeline, hostTime: Double, latency: Double) -> Double {
+        let now = hostNowSeconds()
+        var t = now
+        // Use the event's own time stamp when it is plausible (CoreMIDI stamps are 0 when unknown).
+        if hostTime > 0 && hostTime <= now + 0.05 && now - hostTime < 1.0 { t = hostTime }
+        return max(tl.x0, tl.x(atHost: t - latency))
+    }
+
+    private func recordLive(pitch: Int, vel: Int, on: Bool, hostTime: Double) {
+        lock.sync { () -> Void in
+            guard shared.playing, shared.midiRecording else { return }
+            let tl = shared.timeline
+            let x = stampX(tl, hostTime: hostTime, latency: shared.midiLatency)
+            shared.midiEvents.append(MIDIRec(x: x, beat: tl.fold(x).beat, pitch: pitch, vel: vel, on: on))
         }
     }
 
     /// Plays a few notes on a track's instrument for a moment (chord pad, key audition).
     func audition(trackID: UUID, pitches: [Int], velocity: Int = 84, duration: Double = 0.9) {
         q.async {
-            guard let sampler = self.graph.sampler(for: trackID) else { return }
+            guard !self.shutDown, let sampler = self.graph.sampler(for: trackID) else { return }
             do { try self.startEngineIfNeeded() } catch {
                 ErrorCenter.report(error, while: "start the audio engine")
                 return
@@ -289,6 +419,11 @@ final class AudioEngine {
     }
 
     // MARK: - Song updates (queue)
+
+    private var isRecordingAnything: Bool {
+        if recordingAudioTrack != nil { return true }
+        return lock.sync { shared.midiRecording }
+    }
 
     private func structure(of s: Song) -> [StructureItem] {
         s.tracks.map { StructureItem(id: $0.id, kind: $0.kind, instrument: $0.instrument) }
@@ -307,13 +442,19 @@ final class AudioEngine {
 
     private func applySong(_ new: Song) {
         song = new
+        if shutDown { return }
         let structureNow = structure(of: new)
-        let wasPlaying = isPlaying
         if !graphBuilt || structureNow != lastStructure {
-            if wasPlaying { stopTransport() }
+            if isPlaying {
+                if isRecordingAnything {
+                    ErrorCenter.post("Recording stopped because a track was added, removed or changed. Anything recorded so far was kept.", warning: true)
+                }
+                stopTransport()
+            }
             rebuildGraph()
             lastStructure = structureNow
         } else {
+            // Volume, pan, mute and solo apply live through the mixers, also while recording.
             graph.applyMix(song: new)
             refreshSchedTracks()
         }
@@ -321,14 +462,27 @@ final class AudioEngine {
         let sig = audioSignature(of: new)
         if sig != lastAudioSignature {
             lastAudioSignature = sig
-            if isPlaying && recordingAudioTrack == nil, let req = request, let beat = currentBeat() {
-                // Audio content changed during playback: restart from the current position.
-                var again = req
-                again.fromBeat = beat
-                again.countInBeats = 0
-                startTransport(again)
+            // While recording the transport is never restarted (that would end the take);
+            // moved or re-timed audio is picked up at the next play.
+            if isPlaying && !isRecordingAnything, let req = request {
+                restartFromCurrentPosition(req)
             }
         }
+    }
+
+    /// Restarts playback from where it is now with `req`'s settings (no count-in, no recording, no stop result).
+    private func restartFromCurrentPosition(_ req: PlayRequest) {
+        let tl = timeline
+        let x = max(tl.x0, tl.x(atHost: hostNowSeconds()))
+        var from = tl.fold(x).beat
+        if x < tl.b0 { from = tl.b0 }
+        var again = req
+        again.fromBeat = max(0, from)
+        again.countInBeats = 0
+        again.recordAudioTrack = nil
+        again.recordMIDI = false
+        again.recordTrackID = nil
+        startTransport(again, internalRestart: true)
     }
 
     private func rebuildGraph() {
@@ -337,13 +491,13 @@ final class AudioEngine {
         graph.soundFontURL = ResourceLocator.soundFontURL
         graph.configure(song: song)
         graph.monitorMixer.outputVolume = softwareMonitoring ? 1 : 0
+        engine.mainMixerNode.outputVolume = AudioEngine.masterTrim
         graphBuilt = true
         refreshSchedTracks()
         for issue in graph.takeIssues() { ErrorCenter.post(issue, warning: true) }
         let liveID = lock.sync { shared.liveTrackID }
         let s = liveID.flatMap { graph.sampler(for: $0) }
         lock.sync { shared.liveSampler = s }
-        _ = wasRunning
         do {
             engine.prepare()
             try engine.start()
@@ -353,8 +507,10 @@ final class AudioEngine {
     }
 
     private func refreshSchedTracks() {
-        schedTracks = song.tracks.map { t in
-            SchedTrack(id: t.id, sampler: graph.sampler(for: t.id), audible: AudioGraph.isAudible(t, in: song))
+        schedTracks = song.tracks.map { (t: Track) -> SchedTrack in
+            let s = graph.sampler(for: t.id)
+            return SchedTrack(id: t.id, sampler: s, audible: AudioGraph.isAudible(t, in: song),
+                              midiBlock: graph.midiBlock(for: t.id))
         }
     }
 
@@ -380,15 +536,24 @@ final class AudioEngine {
 
     private func configChanged() {
         q.async {
-            let wasPlaying = self.isPlaying
-            if wasPlaying {
+            if self.shutDown { return }
+            if self.isPlaying {
+                let wasRecording = self.isRecordingAnything
                 self.stopTransport()
-                ErrorCenter.post("The audio device changed, so playback was stopped. Press play to continue.", warning: true)
+                ErrorCenter.post(wasRecording
+                                 ? "The audio device changed, so recording stopped. Anything recorded so far was kept."
+                                 : "The audio device changed, so playback was stopped. Press play to continue.", warning: true)
+            }
+            if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
+            if self.inputConnected {
+                // The old connection carries the old input format and could stop the engine from starting.
+                self.engine.disconnectNodeOutput(self.engine.inputNode)
             }
             self.inputConnected = false
-            self.recorder.removeTapIfNeeded()
+            self.connectedInputFormat = nil
             if self.engine.isRunning { self.engine.stop() }
             self.rebuildGraph()
+            self.restoreInputIfArmed()
         }
     }
 
@@ -404,19 +569,39 @@ final class AudioEngine {
     /// Connects the input node (needs microphone permission) and installs the metering tap.
     func armInput(_ on: Bool, completion: ((String?) -> Void)? = nil) {
         q.async {
+            if self.shutDown {
+                completion.map { c in DispatchQueue.main.async { c(nil) } }
+                return
+            }
             if on {
                 do {
                     try self.ensureInputPath()
                     self.recorder.installTap(on: self.engine.inputNode)
+                    self.inputArmed = true
                     completion.map { c in DispatchQueue.main.async { c(nil) } }
                 } catch {
+                    self.inputArmed = false
                     let msg = ErrorCenter.describe(error)
                     completion.map { c in DispatchQueue.main.async { c(msg) } }
                 }
-            } else if self.recordingAudioTrack == nil {
-                if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
+            } else {
+                self.inputArmed = false
+                if self.recordingAudioTrack == nil && self.pendingRecordingEnd == nil {
+                    if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
+                }
                 completion.map { c in DispatchQueue.main.async { c(nil) } }
             }
+        }
+    }
+
+    /// Re-installs the input path and tap with the current input format when a track is armed.
+    private func restoreInputIfArmed() {
+        guard inputArmed else { return }
+        do {
+            try ensureInputPath()
+            recorder.installTap(on: engine.inputNode)
+        } catch {
+            ErrorCenter.post("The audio input changed and could not be reconnected. \(ErrorCenter.describe(error)) Disarm and arm the track again to retry.")
         }
     }
 
@@ -426,11 +611,17 @@ final class AudioEngine {
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
             throw AppMessage("No audio input is available. Connect a microphone or audio interface, and make sure microphone access is allowed in Settings.")
         }
-        if !inputConnected {
+        var formatChanged = true
+        if let old = connectedInputFormat {
+            formatChanged = old.sampleRate != fmt.sampleRate || old.channelCount != fmt.channelCount
+        }
+        if !inputConnected || formatChanged {
             let wasRunning = engine.isRunning
             if wasRunning { engine.pause() }
+            if inputConnected { engine.disconnectNodeOutput(input) }
             engine.connect(input, to: graph.monitorMixer, format: fmt)
             inputConnected = true
+            connectedInputFormat = fmt
             engine.prepare()
             try engine.start()
         } else if !engine.isRunning {
@@ -441,8 +632,12 @@ final class AudioEngine {
 
     // MARK: - Transport (queue)
 
-    private func startTransport(_ req: PlayRequest) {
-        if isPlaying { stopTransport(notify: false) }
+    private func startTransport(_ req: PlayRequest, internalRestart: Bool = false) {
+        if shutDown { return }
+        if isPlaying {
+            // A running take is ended and delivered (never dropped); callers tell it apart by its generation.
+            stopTransport(notify: isRecordingAnything)
+        }
         finishing = false
         do {
             try startEngineIfNeeded()
@@ -459,15 +654,19 @@ final class AudioEngine {
             tl.looping = true
             tl.loopStart = c.lowerBound
             tl.loopEnd = c.upperBound
-            if b0 < c.lowerBound - 1e-9 || b0 >= c.upperBound - 1e-9 { b0 = c.lowerBound }
+            // A live cycle change keeps playing up to the cycle when the playhead is still before it.
+            let beforeLoop = b0 < c.lowerBound - 1e-9
+            if b0 >= c.upperBound - 1e-9 || (beforeLoop && !internalRestart) { b0 = c.lowerBound }
         }
         tl.b0 = b0
         tl.x0 = b0 - max(0, req.countInBeats)
-        tl.h0 = hostNowSeconds() + 0.10
+        tl.h0 = hostNowSeconds() + (internalRestart ? 0.04 : 0.10)
 
         // Recording set-up happens before the transport clock starts.
         recordingAudioTrack = nil
         if let trackID = req.recordAudioTrack {
+            // A previous take may still be waiting for its latency tail: close it before the new file opens.
+            runPendingRecordingEnd()
             do {
                 try ensureInputPath()
                 if !recorder.tapInstalled { recorder.installTap(on: engine.inputNode) }
@@ -487,6 +686,9 @@ final class AudioEngine {
         clickX = tl.x0
         audioPass = 0
         sounding.removeAll()
+        queuedUntilHost = 0
+        let io = AudioSessionManager.shared.ioBufferDuration
+        midiLookAhead = min(0.08, max(0.04, io * 2 + 0.02))
         rebuildEvents()
         refreshSchedTracks()
 
@@ -501,12 +703,15 @@ final class AudioEngine {
         }
         scheduleAudio(from: b0, to: tl.looping ? tl.loopEnd : max(song.lengthBeats, b0) + 1, offsetX: 0, tl: tl)
 
+        // MIDI is compensated for what the player hears: the full latency minus the input (capture) part.
+        let midiLatency = req.recordMIDI ? max(0, req.latencySeconds - AudioSessionManager.shared.inputLatency) : 0
         lock.sync {
             shared.timeline = tl
             shared.playing = true
             shared.midiRecording = req.recordMIDI
             shared.midiEvents.removeAll()
             shared.pedalEvents.removeAll()
+            shared.midiLatency = midiLatency
         }
 
         let t = DispatchSource.makeTimerSource(flags: .strict, queue: q)
@@ -520,7 +725,8 @@ final class AudioEngine {
     private func emptyResult(_ req: PlayRequest) -> StopResult {
         StopResult(endBeat: req.fromBeat, startBeat: req.fromBeat, loop: req.cycle, countInBeats: req.countInBeats,
                    spb: song.secondsPerBeat, hostStart: 0, passes: 0, audio: nil, audioTrackID: nil, audioError: nil,
-                   midiNotes: [], pedal: [], recordedMIDI: false, latencySeconds: req.latencySeconds, wasRecordingAudio: false)
+                   midiNotes: [], pedal: [], recordedMIDI: false, latencySeconds: req.latencySeconds, wasRecordingAudio: false,
+                   generation: req.generation, recordTrackID: nil)
     }
 
     private func tick() {
@@ -528,10 +734,11 @@ final class AudioEngine {
         let tl = timeline
         let now = hostNowSeconds()
 
-        // MIDI: send events that are due (tiny look-ahead covers the IO buffer).
-        let xMIDI = tl.x(atHost: now + max(0.002, AudioSessionManager.shared.ioBufferDuration * 0.5))
+        // MIDI: events inside the look-ahead window are queued on the samplers with sample offsets.
+        let xMIDI = tl.x(atHost: now + midiLookAhead)
         if xMIDI > midiX {
-            processMIDI(to: xMIDI, tl: tl)
+            let ref = nextRenderHost(now: now)
+            processMIDI(to: xMIDI, tl: tl, ref: ref)
             midiX = xMIDI
         }
 
@@ -558,8 +765,30 @@ final class AudioEngine {
         }
     }
 
-    private func processMIDI(to xEnd: Double, tl: Timeline) {
-        tl.walk(from: midiX, to: xEnd) { fb0, fb1, _, endsAtWrap in
+    // MARK: MIDI scheduling
+
+    /// Host time at which the next render cycle starts (the reference for "immediate + offset" events).
+    private func nextRenderHost(now: Double) -> Double {
+        let buf = max(0.001, AudioSessionManager.shared.ioBufferDuration)
+        guard let last = engine.outputNode.lastRenderTime, last.isHostTimeValid else { return now }
+        var h = AVAudioTime.seconds(forHostTime: last.hostTime) + buf
+        if h < now - 0.1 || h > now + 0.5 { return now }      // stale or odd time stamp
+        var steps = 0
+        while h < now && steps < 64 {
+            h += buf
+            steps += 1
+        }
+        return h
+    }
+
+    private func offsetFrames(host: Double, ref: Double) -> Int64 {
+        let frames = (host - ref) * graph.stereo.sampleRate
+        if !(frames > 0) { return 0 }
+        return Int64(min(AudioEngine.maxEventOffset, frames.rounded()))
+    }
+
+    private func processMIDI(to xEnd: Double, tl: Timeline, ref: Double) {
+        tl.walk(from: midiX, to: xEnd) { fb0, fb1, offset, endsAtWrap in
             if fb1 > fb0 && !events.isEmpty {
                 var lo = 0
                 var hi = events.count
@@ -569,52 +798,91 @@ final class AudioEngine {
                 }
                 var i = lo
                 while i < events.count && events[i].beat < fb1 - 1e-9 {
-                    send(events[i])
+                    let e = events[i]
+                    send(e, host: tl.host(atX: e.beat + offset), ref: ref)
                     i += 1
                 }
             }
-            if endsAtWrap { releaseSounding() }
+            if endsAtWrap {
+                let wrapHost = tl.host(atX: fb1 + offset)
+                releaseSounding(frames: offsetFrames(host: wrapHost, ref: ref))
+                queuedUntilHost = max(queuedUntilHost, wrapHost)
+            }
         }
     }
 
-    private func send(_ e: SchedEvent) {
+    /// Sends one MIDI message to a track's sampler `frames` after the start of the next render cycle.
+    private func sendMIDI(_ t: SchedTrack, _ status: UInt8, _ data1: UInt8, _ data2: UInt8, frames: Int64) {
+        if let block = t.midiBlock {
+            let bytes: [UInt8] = [status, data1, data2]
+            let when = AudioEngine.immediateSampleTime + max(0, frames)
+            bytes.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress { block(when, 0, 3, base) }
+            }
+        } else if let s = t.sampler {
+            switch status & 0xF0 {
+            case 0x90: s.startNote(data1, withVelocity: data2, onChannel: 0)
+            case 0x80: s.stopNote(data1, onChannel: 0)
+            case 0xB0: s.sendController(data1, withValue: data2, onChannel: 0)
+            default: break
+            }
+        }
+    }
+
+    private func send(_ e: SchedEvent, host: Double, ref: Double) {
         guard e.track >= 0, e.track < schedTracks.count else { return }
         let t = schedTracks[e.track]
-        guard let sampler = t.sampler else { return }
+        guard t.sampler != nil else { return }
         let key = e.track * 256 + Int(e.pitch)
+        let frames = offsetFrames(host: host, ref: ref)
         switch e.order {
         case 3:
             guard t.audible else { return }
-            if sounding.contains(key) { sampler.stopNote(e.pitch, onChannel: 0) }
-            sampler.startNote(e.pitch, withVelocity: e.vel, onChannel: 0)
+            if sounding.contains(key) { sendMIDI(t, 0x80, e.pitch, 0, frames: frames) }
+            sendMIDI(t, 0x90, e.pitch, e.vel, frames: frames)
             sounding.insert(key)
         case 0:
-            if sounding.remove(key) != nil { sampler.stopNote(e.pitch, onChannel: 0) }
+            if sounding.remove(key) != nil { sendMIDI(t, 0x80, e.pitch, 0, frames: frames) }
         case 2:
-            if t.audible { sampler.sendController(64, withValue: 127, onChannel: 0) }
+            if t.audible { sendMIDI(t, 0xB0, 64, 127, frames: frames) }
         case 1:
-            sampler.sendController(64, withValue: 0, onChannel: 0)
+            sendMIDI(t, 0xB0, 64, 0, frames: frames)
         default:
             break
         }
+        queuedUntilHost = max(queuedUntilHost, host)
     }
 
-    private func releaseSounding() {
+    private func releaseSounding(frames: Int64) {
         for key in sounding {
             let track = key / 256
             let pitch = UInt8(key % 256)
-            if track < schedTracks.count { schedTracks[track].sampler?.stopNote(pitch, onChannel: 0) }
+            if track < schedTracks.count { sendMIDI(schedTracks[track], 0x80, pitch, 0, frames: frames) }
         }
         sounding.removeAll()
-        for t in schedTracks { t.sampler?.sendController(64, withValue: 0, onChannel: 0) }
+        for t in schedTracks { sendMIDI(t, 0xB0, 64, 0, frames: frames) }
     }
 
+    /// Silences every sampler now (all notes off, all sound off, pedal up), and again just after the
+    /// latest event that was queued ahead, so nothing queued before a stop or seek keeps sounding.
     private func allNotesOff() {
-        releaseSounding()
-        for t in schedTracks {
-            t.sampler?.sendController(123, withValue: 0, onChannel: 0)
-            t.sampler?.sendController(120, withValue: 0, onChannel: 0)
+        releaseSounding(frames: 0)
+        let now = hostNowSeconds()
+        var late: Int64 = 0
+        if queuedUntilHost > now {
+            late = offsetFrames(host: queuedUntilHost + 0.001, ref: nextRenderHost(now: now))
         }
+        for t in schedTracks {
+            sendMIDI(t, 0xB0, 123, 0, frames: 0)
+            sendMIDI(t, 0xB0, 120, 0, frames: 0)
+            sendMIDI(t, 0xB0, 64, 0, frames: 0)
+            if late > 0 && t.midiBlock != nil {
+                sendMIDI(t, 0xB0, 123, 0, frames: late)
+                sendMIDI(t, 0xB0, 120, 0, frames: late)
+                sendMIDI(t, 0xB0, 64, 0, frames: late)
+            }
+        }
+        queuedUntilHost = 0
     }
 
     private func scheduleClicks(to xEnd: Double, tl: Timeline, now: Double) {
@@ -640,7 +908,6 @@ final class AudioEngine {
             }
         }
     }
-
     // MARK: Audio region scheduling
 
     private func openFile(_ name: String) -> AVAudioFile? {
@@ -702,9 +969,13 @@ final class AudioEngine {
         }
     }
 
+
     // MARK: Stop
 
-    private func stopTransport(notify: Bool = true) {
+    /// Stops the transport. A stop that ends a recording always delivers its result (the take is never
+    /// dropped), even with `notify: false`. `deliver` replaces `onStopped` for this one result.
+    /// `touchNodes: false` skips the audio nodes (after a media services reset they are no longer valid).
+    private func stopTransport(notify: Bool = true, deliver: ((StopResult) -> Void)? = nil, touchNodes: Bool = true) {
         guard isPlaying else { return }
         let tl = timeline
         let now = hostNowSeconds()
@@ -712,37 +983,62 @@ final class AudioEngine {
         let folded = tl.fold(xNow)
         timer?.cancel()
         timer = nil
-        metroPlayer.stop()
-        for t in song.tracks where t.kind == .audio { graph.player(for: t.id)?.stop() }
-        allNotesOff()
+        if touchNodes {
+            metroPlayer.stop()
+            for t in song.tracks where t.kind == .audio { graph.player(for: t.id)?.stop() }
+            allNotesOff()
+        } else {
+            sounding.removeAll()
+            queuedUntilHost = 0
+        }
 
         var midiNotes: [AbsNote] = []
         var pedal: [PedalEvent] = []
         var recordedMIDI = false
-        let endBeat = max(tl.b0, folded.beat)
-        let (events, pedals, wasMIDI): ([(beat: Double, pitch: Int, vel: Int, on: Bool)], [(beat: Double, down: Bool)], Bool) = lock.sync {
+        let endBeat = xNow < tl.b0 ? tl.b0 : folded.beat
+        let (events, pedals, wasMIDI): ([MIDIRec], [(beat: Double, down: Bool)], Bool) = lock.sync {
             let r = (shared.midiEvents, shared.pedalEvents, shared.midiRecording)
             shared.playing = false
             shared.midiRecording = false
+            shared.midiEvents.removeAll()
+            shared.pedalEvents.removeAll()
             return r
         }
         if wasMIDI {
             recordedMIDI = true
-            var open: [Int: (beat: Double, vel: Int)] = [:]
-            for e in events {
-                if e.on {
-                    if let prev = open[e.pitch] {
-                        midiNotes.append(AbsNote(start: prev.beat, length: max(0.05, e.beat - prev.beat), pitch: e.pitch, velocity: prev.vel))
+            // Durations come from unrolled positions, so a note held across the cycle wrap keeps its length.
+            func closeNote(_ o: MIDIRec, endX: Double) {
+                var start = o.beat
+                var len = endX - o.x
+                if tl.looping && o.beat < tl.loopEnd - 1e-9 {
+                    let room = tl.loopEnd - o.beat
+                    if len > room {
+                        if room < 0.125 && o.beat >= tl.loopStart {
+                            // Played a hair before the wrap: it belongs to the downbeat of the next pass.
+                            start = tl.loopStart
+                            len = min(len - room, tl.loopLength)
+                        } else {
+                            len = room      // end it at the loop end instead of wrapping into a blip
+                        }
                     }
-                    open[e.pitch] = (e.beat, e.vel)
+                }
+                midiNotes.append(AbsNote(start: start, length: max(0.05, len), pitch: o.pitch, velocity: o.vel))
+            }
+            let ordered = events.enumerated().sorted { a, b in
+                if a.element.x != b.element.x { return a.element.x < b.element.x }
+                return a.offset < b.offset
+            }.map { $0.element }
+            var open: [Int: MIDIRec] = [:]
+            for e in ordered {
+                if e.on {
+                    if let prev = open[e.pitch] { closeNote(prev, endX: e.x) }
+                    open[e.pitch] = e
                 } else if let o = open[e.pitch] {
-                    midiNotes.append(AbsNote(start: o.beat, length: max(0.05, e.beat - o.beat), pitch: e.pitch, velocity: o.vel))
+                    closeNote(o, endX: e.x)
                     open[e.pitch] = nil
                 }
             }
-            for (pitch, o) in open {
-                midiNotes.append(AbsNote(start: o.beat, length: max(0.05, endBeat - o.beat), pitch: pitch, velocity: o.vel))
-            }
+            for (_, o) in open { closeNote(o, endX: xNow) }
             midiNotes.sort { $0.start < $1.start }
             pedal = pedals.map { PedalEvent(beat: $0.beat, down: $0.down) }
         }
@@ -754,30 +1050,43 @@ final class AudioEngine {
         var result = StopResult(endBeat: endBeat, startBeat: tl.b0, loop: loop, countInBeats: tl.b0 - tl.x0, spb: tl.spb,
                                 hostStart: tl.h0, passes: folded.pass + 1, audio: nil, audioTrackID: recTrack, audioError: nil,
                                 midiNotes: midiNotes, pedal: pedal, recordedMIDI: recordedMIDI,
-                                latencySeconds: req?.latencySeconds ?? 0, wasRecordingAudio: recTrack != nil)
-        guard notify else {
-            if recTrack != nil { recorder.endWriting { _, _ in } }
-            return
+                                latencySeconds: req?.latencySeconds ?? 0, wasRecordingAudio: recTrack != nil,
+                                generation: req?.generation ?? 0, recordTrackID: req?.recordTrackID ?? recTrack)
+        // Never drop a take silently.
+        guard notify || recTrack != nil || wasMIDI else { return }
+
+        let deliverResult: (StopResult) -> Void = { r in
+            if let d = deliver { d(r) } else { self.onStopped?(r) }
         }
+        finishGroup.enter()
         if recTrack != nil {
             // Keep capturing for the latency amount so the very end of the take is not cut off.
             let tail = min(0.4, max(0.02, req?.latencySeconds ?? 0.05))
-            q.asyncAfter(deadline: .now() + tail) {
+            pendingRecordingEndID += 1
+            let endID = pendingRecordingEndID
+            pendingRecordingEnd = {
                 self.recorder.endWriting { audio, failure in
                     result.audio = audio
                     result.audioError = failure
-                    self.onStopped?(result)
+                    deliverResult(result)
+                    self.finishGroup.leave()
                 }
             }
+            q.asyncAfter(deadline: .now() + tail) {
+                if self.pendingRecordingEndID == endID { self.runPendingRecordingEnd() }
+            }
         } else {
-            DispatchQueue.main.async { self.onStopped?(result) }
+            DispatchQueue.main.async {
+                deliverResult(result)
+                self.finishGroup.leave()
+            }
         }
     }
-}
 
-extension AudioRecorder {
-    func removeTapIfNeeded() {
-        // The tap is removed by the engine on a configuration change; just forget it.
-        markTapRemoved()
+    /// Finishes a take that is waiting for its latency tail (queue).
+    private func runPendingRecordingEnd() {
+        guard let end = pendingRecordingEnd else { return }
+        pendingRecordingEnd = nil
+        end()
     }
 }
