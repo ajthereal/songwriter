@@ -38,11 +38,7 @@ final class MeterModel: ObservableObject {
 /// does not make every view that observes the session (timeline lanes, ruler, headers) render again.
 final class TransportModel: ObservableObject {
     /// The bar under the playhead while playing (0-based, -1 during a count-in).
-    /// The bar under the playhead while playing; published by `transport`, not by the session.
-    var playingBar: Int {
-        get { transport.playingBar }
-        set { if transport.playingBar != newValue { transport.playingBar = newValue } }
-    }
+    @Published var playingBar = 0
 }
 
 /// Remembers generated follow-chords parts so the timeline and the piano roll do not run the band
