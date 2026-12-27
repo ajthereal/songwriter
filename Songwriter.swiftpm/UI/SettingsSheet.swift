@@ -130,6 +130,13 @@ struct MeasureLatencySheet: View {
     @State private var mode: LatencyTestMode = .speakerToMic
     /// A problem found before the test could start (recording, microphone access).
     @State private var message = ""
+    /// Whether the sheet is still on screen, read by callbacks that arrive after it closed.
+    @State private var life = SheetLife()
+
+    /// A reference, so callbacks see the value of now rather than of when they were made.
+    final class SheetLife {
+        var open = true
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -170,7 +177,13 @@ struct MeasureLatencySheet: View {
         }
         .background(Theme.paper)
         .interactiveDismissDisabled(test.isRunning)
-        .onDisappear { test.cancel() }
+        .onDisappear {
+            life.open = false
+            test.cancel()
+            // A running test gives the audio back when it ends (onEnded); otherwise give it back now.
+            // resumeAudio does nothing when the audio is not suspended, so it never runs twice.
+            if !test.isRunning { session.resumeAudio() }
+        }
     }
 
     private func modeCard(_ m: LatencyTestMode) -> some View {
@@ -311,12 +324,22 @@ struct MeasureLatencySheet: View {
             message = "Stop recording first, then measure latency."
             return
         }
-        // The test uses its own audio engine: stop the song first. Afterwards the app's engine is started
-        // again (and the armed input reconnected) the same way as after an interruption.
-        if session.isPlaying { session.stop() }
+        // The test uses its own audio engine: the song stops and the app's engine lets go of the microphone
+        // first. When the test ends (finished, failed or cancelled) the app's engine starts again and the armed
+        // input is reconnected.
         let s = session
-        test.onEnded = { s.interruptionEnded() }
-        test.start(mode: mode)
+        let life = self.life
+        let test = self.test
+        let mode = self.mode
+        test.onEnded = { s.resumeAudio() }
+        s.suspendAudio {
+            // The sheet closed (or the audio came back) while the engine was stopping: don't start the test.
+            guard life.open, s.audioSuspended, !test.isRunning else {
+                if !test.isRunning { s.resumeAudio() }
+                return
+            }
+            test.start(mode: mode)
+        }
     }
 
     private func use(_ m: LatencyMeasurement, ms: Double) {

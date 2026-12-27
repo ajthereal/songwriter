@@ -161,6 +161,8 @@ final class ProjectSession: ObservableObject, Identifiable {
     /// they never change the transport state, but a take they carry is still committed.
     private var transportGen = 0
     private var closing = false
+    /// The app's engine is stopped so the latency test has the microphone (see `suspendAudio`).
+    private(set) var audioSuspended = false
     private var closeWaiters: [() -> Void] = []
     private let engineRef = EngineRef()
     private let saveQueue = DispatchQueue(label: "com.ajthereal.songwriter.save", qos: .utility)
@@ -265,6 +267,31 @@ final class ProjectSession: ObservableObject, Identifiable {
         engine.resumeAfterInterruption()
     }
 
+    /// Stops playback, removes the input tap and stops the app's audio engine so another engine (the latency
+    /// test) has the microphone alone. Never call it while recording (callers check). Calling it again before
+    /// `resumeAudio` does nothing more. `completion` runs on the main thread once the engine has stopped; it is
+    /// not called when the project is closing.
+    func suspendAudio(completion: (() -> Void)? = nil) {
+        guard !closing else { return }
+        if isRecording { return }
+        if isPlaying { stop() }
+        if audioSuspended {
+            if let c = completion { engine.suspend(completion: c) }    // runs after the first suspend finished
+            return
+        }
+        audioSuspended = true
+        engine.suspend(completion: completion)
+    }
+
+    /// Starts the app's engine again after `suspendAudio` and reconnects the armed input and its meter.
+    /// Does nothing when the audio is not suspended, so it is safe to call more than once.
+    func resumeAudio() {
+        guard audioSuspended else { return }
+        audioSuspended = false
+        guard !closing else { return }
+        engine.resume()
+    }
+
     /// Headphones, a microphone or an interface were plugged in or out.
     func audioRouteChanged() {
         guard !closing else { return }
@@ -284,7 +311,10 @@ final class ProjectSession: ObservableObject, Identifiable {
         old.abandonAfterMediaReset { [weak self] result in
             guard let self = self, !self.closing else { return }
             if let r = result, r.hasRecording { self.commitRecording(r) }
-            self.installEngine(AudioEngine(projectAudioDir: self.audioDir))
+            let fresh = AudioEngine(projectAudioDir: self.audioDir)
+            // The latency test may still be running: the new engine waits for `resumeAudio` too.
+            if self.audioSuspended { fresh.suspend() }
+            self.installEngine(fresh)
             if let t = self.armedTrack, t.kind == .audio {
                 self.engine.armInput(true) { [weak self] message in
                     if let m = message {

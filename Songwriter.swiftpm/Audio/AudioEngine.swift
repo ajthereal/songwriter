@@ -190,6 +190,8 @@ final class AudioEngine {
     private var finishing = false
     private var configObserver: NSObjectProtocol?
     private var shutDown = false
+    /// Stopped on purpose (the latency test has the microphone): nothing starts the engine until `resume`.
+    private var suspended = false
     /// Host time of the latest MIDI event handed to a sampler ahead of time.
     private var queuedUntilHost: Double = 0
     private var midiLookAhead: Double = 0.04
@@ -319,16 +321,60 @@ final class AudioEngine {
     /// Re-attaches the input after an audio route change so the armed track's meter keeps working.
     func audioRouteChanged() {
         q.async {
-            guard !self.shutDown, self.inputArmed, self.recordingAudioTrack == nil, self.pendingRecordingEnd == nil else { return }
+            guard !self.shutDown, !self.suspended, self.inputArmed, self.recordingAudioTrack == nil, self.pendingRecordingEnd == nil else { return }
             if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
             self.restoreInputIfArmed()
+        }
+    }
+
+    /// Stops the transport, removes the input tap, disconnects the input and stops the engine so another engine
+    /// (the latency test) has the microphone and the output to itself. Nothing starts this engine again until
+    /// `resume`; an armed input is remembered and reconnected then. Calling it twice does nothing more.
+    /// `completion` runs on the main thread once the engine has stopped.
+    func suspend(completion: (() -> Void)? = nil) {
+        q.async {
+            if !self.shutDown && !self.suspended {
+                self.suspended = true
+                // Callers stop first and never suspend while recording; a take is still never dropped.
+                if self.isPlaying { self.stopTransport() }
+                self.runPendingRecordingEnd()
+                if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
+                self.allNotesOff()
+                if self.engine.isRunning { self.engine.stop() }
+                if self.inputConnected {
+                    // Reconnected with the input's format at resume (the test may leave another sample rate).
+                    self.engine.disconnectNodeOutput(self.engine.inputNode)
+                    self.inputConnected = false
+                    self.connectedInputFormat = nil
+                }
+            }
+            completion.map { c in DispatchQueue.main.async { c() } }
+        }
+    }
+
+    /// Undoes `suspend`: starts the engine and reconnects the armed input and its meter. Does nothing when the
+    /// engine is not suspended.
+    func resume() {
+        q.async {
+            guard !self.shutDown, self.suspended else { return }
+            self.suspended = false
+            do {
+                try self.startEngineIfNeeded()
+            } catch {
+                ErrorCenter.report(error, while: "restart audio after the latency test")
+                return
+            }
+            if self.inputArmed && self.recordingAudioTrack == nil {
+                if self.recorder.tapInstalled { self.recorder.removeTap(from: self.engine.inputNode) }
+                self.restoreInputIfArmed()
+            }
         }
     }
 
     /// Restarts the engine after an interruption (phone call, another app) has ended.
     func resumeAfterInterruption() {
         q.async {
-            guard !self.shutDown else { return }
+            guard !self.shutDown, !self.suspended else { return }
             do {
                 try self.startEngineIfNeeded()
             } catch {
@@ -413,7 +459,7 @@ final class AudioEngine {
     /// Plays a few notes on a track's instrument for a moment (chord pad, key audition).
     func audition(trackID: UUID, pitches: [Int], velocity: Int = 84, duration: Double = 0.9) {
         q.async {
-            guard !self.shutDown, let sampler = self.graph.sampler(for: trackID) else { return }
+            guard !self.shutDown, !self.suspended, let sampler = self.graph.sampler(for: trackID) else { return }
             do { try self.startEngineIfNeeded() } catch {
                 ErrorCenter.report(error, while: "start the audio engine")
                 return
@@ -524,6 +570,7 @@ final class AudioEngine {
         let liveID = lock.sync { shared.liveTrackID }
         let s = liveID.flatMap { graph.sampler(for: $0) }
         lock.sync { shared.liveSampler = s }
+        if suspended { return }
         do {
             engine.prepare()
             try engine.start()
@@ -586,6 +633,9 @@ final class AudioEngine {
     // MARK: - Engine / input
 
     private func startEngineIfNeeded() throws {
+        if suspended {
+            throw AppMessage("Audio is paused while the latency test runs. Close the test, then try again.")
+        }
         if engine.isRunning { return }
         if !graphBuilt { rebuildGraph() }
         engine.prepare()
@@ -599,7 +649,11 @@ final class AudioEngine {
                 completion.map { c in DispatchQueue.main.async { c(nil) } }
                 return
             }
-            if on {
+            if on && self.suspended {
+                // Connected when the engine resumes.
+                self.inputArmed = true
+                completion.map { c in DispatchQueue.main.async { c(nil) } }
+            } else if on {
                 do {
                     try self.ensureInputPath()
                     self.recorder.installTap(on: self.engine.inputNode)
@@ -622,7 +676,7 @@ final class AudioEngine {
 
     /// Re-installs the input path and tap with the current input format when a track is armed.
     private func restoreInputIfArmed() {
-        guard inputArmed else { return }
+        guard inputArmed, !suspended else { return }
         do {
             try ensureInputPath()
             recorder.installTap(on: engine.inputNode)
