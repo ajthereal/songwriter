@@ -1,0 +1,3 @@
+BUILD Songwriter.swiftpm/App/ProjectSession.swift:43:15: error: cannot find 'transport' in scope
+BUILD Songwriter.swiftpm/App/ProjectSession.swift:44:18: error: cannot find 'transport' in scope
+BUILD Songwriter.swiftpm/App/ProjectSession.swift:44:53: error: cannot find 'transport' in scope
