@@ -33,23 +33,23 @@ Building for debugging...
 [18/21] Compiling Core SunoPack.swift
 [19/21] Compiling Core UndoStack.swift
 [20/25] Compiling CoreTests ModelTests.swift
-[21/25] Emitting module CoreTests
-[22/25] Compiling CoreTests AuditFixTests.swift
-[23/25] Compiling CoreTests MIDIAndLoudnessTests.swift
+[21/25] Compiling CoreTests AuditFixTests.swift
+[22/25] Compiling CoreTests MIDIAndLoudnessTests.swift
+[23/25] Emitting module CoreTests
 [24/26] Compiling CoreTests TheoryTests.swift
 [25/28] Compiling CoreTestsPackageTests runner.swift
 [26/28] Emitting module CoreTestsPackageTests
 [26/28] Write Objects.LinkFileList
 [27/28] Linking CoreTestsPackageTests
-Build complete! (29.56s)
-Test Suite 'All tests' started at 2026-12-27 03:09:29.211.
-Test Suite 'CoreTestsPackageTests.xctest' started at 2026-12-27 03:09:29.215.
-Test Suite 'AudioCleanupTests' started at 2026-12-27 03:09:29.215.
+Build complete! (26.04s)
+Test Suite 'All tests' started at 2026-12-27 03:25:29.520.
+Test Suite 'CoreTestsPackageTests.xctest' started at 2026-12-27 03:25:29.521.
+Test Suite 'AudioCleanupTests' started at 2026-12-27 03:25:29.521.
 Test Case '-[CoreTests.AudioCleanupTests testOnlyOldUnreferencedAudioFiles]' started.
 Test Case '-[CoreTests.AudioCleanupTests testOnlyOldUnreferencedAudioFiles]' passed (0.003 seconds).
-Test Suite 'AudioCleanupTests' passed at 2026-12-27 03:09:29.218.
+Test Suite 'AudioCleanupTests' passed at 2026-12-27 03:25:29.525.
 	 Executed 1 test, with 0 failures (0 unexpected) in 0.003 (0.003) seconds
-Test Suite 'AuditTheoryTests' started at 2026-12-27 03:09:29.218.
+Test Suite 'AuditTheoryTests' started at 2026-12-27 03:25:29.525.
 Test Case '-[CoreTests.AuditTheoryTests testChordPadSpelling]' started.
 Test Case '-[CoreTests.AuditTheoryTests testChordPadSpelling]' passed (0.000 seconds).
 Test Case '-[CoreTests.AuditTheoryTests testEbMinorUsesFlats]' started.
@@ -58,28 +58,28 @@ Test Case '-[CoreTests.AuditTheoryTests testMakeEditableKeepsChordsAfterLastSect
 Test Case '-[CoreTests.AuditTheoryTests testMakeEditableKeepsChordsAfterLastSection]' passed (0.002 seconds).
 Test Case '-[CoreTests.AuditTheoryTests testRootFiveOnSlashChord]' started.
 Test Case '-[CoreTests.AuditTheoryTests testRootFiveOnSlashChord]' passed (0.000 seconds).
-Test Suite 'AuditTheoryTests' passed at 2026-12-27 03:09:29.222.
+Test Suite 'AuditTheoryTests' passed at 2026-12-27 03:25:29.529.
 	 Executed 4 tests, with 0 failures (0 unexpected) in 0.003 (0.004) seconds
-Test Suite 'BandGeneratorTests' started at 2026-12-27 03:09:29.222.
+Test Suite 'BandGeneratorTests' started at 2026-12-27 03:25:29.529.
 Test Case '-[CoreTests.BandGeneratorTests testBassRootsFollowChords]' started.
 Test Case '-[CoreTests.BandGeneratorTests testBassRootsFollowChords]' passed (0.001 seconds).
 Test Case '-[CoreTests.BandGeneratorTests testChartLayout]' started.
-Test Case '-[CoreTests.BandGeneratorTests testChartLayout]' passed (0.001 seconds).
+Test Case '-[CoreTests.BandGeneratorTests testChartLayout]' passed (0.000 seconds).
 Test Case '-[CoreTests.BandGeneratorTests testDeterministic]' started.
-Test Case '-[CoreTests.BandGeneratorTests testDeterministic]' passed (0.009 seconds).
+Test Case '-[CoreTests.BandGeneratorTests testDeterministic]' passed (0.006 seconds).
 Test Case '-[CoreTests.BandGeneratorTests testDrums]' started.
 Test Case '-[CoreTests.BandGeneratorTests testDrums]' passed (0.001 seconds).
 Test Case '-[CoreTests.BandGeneratorTests testMakeEditable]' started.
-Test Case '-[CoreTests.BandGeneratorTests testMakeEditable]' passed (0.002 seconds).
+Test Case '-[CoreTests.BandGeneratorTests testMakeEditable]' passed (0.003 seconds).
 Test Case '-[CoreTests.BandGeneratorTests testRangeRestriction]' started.
-Test Case '-[CoreTests.BandGeneratorTests testRangeRestriction]' passed (0.001 seconds).
+Test Case '-[CoreTests.BandGeneratorTests testRangeRestriction]' passed (0.002 seconds).
 Test Case '-[CoreTests.BandGeneratorTests testTimingWithinBars]' started.
-Test Case '-[CoreTests.BandGeneratorTests testTimingWithinBars]' passed (0.009 seconds).
+Test Case '-[CoreTests.BandGeneratorTests testTimingWithinBars]' passed (0.008 seconds).
 Test Case '-[CoreTests.BandGeneratorTests testWaltz]' started.
 Test Case '-[CoreTests.BandGeneratorTests testWaltz]' passed (0.001 seconds).
-Test Suite 'BandGeneratorTests' passed at 2026-12-27 03:09:29.249.
-	 Executed 8 tests, with 0 failures (0 unexpected) in 0.025 (0.027) seconds
-Test Suite 'ChordTests' started at 2026-12-27 03:09:29.249.
+Test Suite 'BandGeneratorTests' passed at 2026-12-27 03:25:29.551.
+	 Executed 8 tests, with 0 failures (0 unexpected) in 0.021 (0.022) seconds
+Test Suite 'ChordTests' started at 2026-12-27 03:25:29.551.
 Test Case '-[CoreTests.ChordTests testParseBasic]' started.
 Test Case '-[CoreTests.ChordTests testParseBasic]' passed (0.000 seconds).
 Test Case '-[CoreTests.ChordTests testParseRejectsGarbage]' started.
@@ -90,25 +90,25 @@ Test Case '-[CoreTests.ChordTests testPitchClassesAndDisplay]' started.
 Test Case '-[CoreTests.ChordTests testPitchClassesAndDisplay]' passed (0.000 seconds).
 Test Case '-[CoreTests.ChordTests testSpelling]' started.
 Test Case '-[CoreTests.ChordTests testSpelling]' passed (0.000 seconds).
-Test Suite 'ChordTests' passed at 2026-12-27 03:09:29.250.
+Test Suite 'ChordTests' passed at 2026-12-27 03:25:29.552.
 	 Executed 5 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
-Test Suite 'ClearRangeTests' started at 2026-12-27 03:09:29.250.
+Test Suite 'ClearRangeTests' started at 2026-12-27 03:25:29.552.
 Test Case '-[CoreTests.ClearRangeTests testClearRangeSplitsAndRemoves]' started.
 Test Case '-[CoreTests.ClearRangeTests testClearRangeSplitsAndRemoves]' passed (0.000 seconds).
-Test Suite 'ClearRangeTests' passed at 2026-12-27 03:09:29.250.
+Test Suite 'ClearRangeTests' passed at 2026-12-27 03:25:29.552.
 	 Executed 1 test, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
-Test Suite 'CodecTests' started at 2026-12-27 03:09:29.250.
+Test Suite 'CodecTests' started at 2026-12-27 03:25:29.552.
 Test Case '-[CoreTests.CodecTests testDemoSong]' started.
 Test Case '-[CoreTests.CodecTests testDemoSong]' passed (0.000 seconds).
 Test Case '-[CoreTests.CodecTests testFutureVersionRejected]' started.
-Test Case '-[CoreTests.CodecTests testFutureVersionRejected]' passed (0.004 seconds).
+Test Case '-[CoreTests.CodecTests testFutureVersionRejected]' passed (0.006 seconds).
 Test Case '-[CoreTests.CodecTests testGarbageRejected]' started.
-Test Case '-[CoreTests.CodecTests testGarbageRejected]' passed (0.000 seconds).
+Test Case '-[CoreTests.CodecTests testGarbageRejected]' passed (0.001 seconds).
 Test Case '-[CoreTests.CodecTests testRoundTrip]' started.
-Test Case '-[CoreTests.CodecTests testRoundTrip]' passed (0.003 seconds).
-Test Suite 'CodecTests' passed at 2026-12-27 03:09:29.259.
-	 Executed 4 tests, with 0 failures (0 unexpected) in 0.008 (0.008) seconds
-Test Suite 'KeyTests' started at 2026-12-27 03:09:29.259.
+Test Case '-[CoreTests.CodecTests testRoundTrip]' passed (0.002 seconds).
+Test Suite 'CodecTests' passed at 2026-12-27 03:25:29.562.
+	 Executed 4 tests, with 0 failures (0 unexpected) in 0.009 (0.010) seconds
+Test Suite 'KeyTests' started at 2026-12-27 03:25:29.562.
 Test Case '-[CoreTests.KeyTests testAllKeys]' started.
 Test Case '-[CoreTests.KeyTests testAllKeys]' passed (0.000 seconds).
 Test Case '-[CoreTests.KeyTests testBMinorDiatonic]' started.
@@ -121,49 +121,49 @@ Test Case '-[CoreTests.KeyTests testFlatKeySpelling]' started.
 Test Case '-[CoreTests.KeyTests testFlatKeySpelling]' passed (0.000 seconds).
 Test Case '-[CoreTests.KeyTests testTimeSignature]' started.
 Test Case '-[CoreTests.KeyTests testTimeSignature]' passed (0.000 seconds).
-Test Suite 'KeyTests' passed at 2026-12-27 03:09:29.261.
-	 Executed 6 tests, with 0 failures (0 unexpected) in 0.001 (0.002) seconds
-Test Suite 'LoudnessTests' started at 2026-12-27 03:09:29.261.
+Test Suite 'KeyTests' passed at 2026-12-27 03:25:29.563.
+	 Executed 6 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'LoudnessTests' started at 2026-12-27 03:25:29.563.
 Test Case '-[CoreTests.LoudnessTests testAbsoluteGateIgnoresSilence]' started.
-Test Case '-[CoreTests.LoudnessTests testAbsoluteGateIgnoresSilence]' passed (0.358 seconds).
+Test Case '-[CoreTests.LoudnessTests testAbsoluteGateIgnoresSilence]' passed (0.340 seconds).
 Test Case '-[CoreTests.LoudnessTests testFullScaleMonoSine]' started.
-Test Case '-[CoreTests.LoudnessTests testFullScaleMonoSine]' passed (0.086 seconds).
+Test Case '-[CoreTests.LoudnessTests testFullScaleMonoSine]' passed (0.079 seconds).
 Test Case '-[CoreTests.LoudnessTests testLevelScalesInDB]' started.
-Test Case '-[CoreTests.LoudnessTests testLevelScalesInDB]' passed (0.254 seconds).
+Test Case '-[CoreTests.LoudnessTests testLevelScalesInDB]' passed (0.228 seconds).
 Test Case '-[CoreTests.LoudnessTests testLimiterHonoursCeiling]' started.
-Test Case '-[CoreTests.LoudnessTests testLimiterHonoursCeiling]' passed (0.325 seconds).
+Test Case '-[CoreTests.LoudnessTests testLimiterHonoursCeiling]' passed (0.261 seconds).
 Test Case '-[CoreTests.LoudnessTests testLimiterLeavesQuietSignalAlone]' started.
-Test Case '-[CoreTests.LoudnessTests testLimiterLeavesQuietSignalAlone]' passed (0.082 seconds).
+Test Case '-[CoreTests.LoudnessTests testLimiterLeavesQuietSignalAlone]' passed (0.066 seconds).
 Test Case '-[CoreTests.LoudnessTests testNormalisationTowardTarget]' started.
-Test Case '-[CoreTests.LoudnessTests testNormalisationTowardTarget]' passed (0.222 seconds).
+Test Case '-[CoreTests.LoudnessTests testNormalisationTowardTarget]' passed (0.190 seconds).
 Test Case '-[CoreTests.LoudnessTests testOtherSampleRate]' started.
-Test Case '-[CoreTests.LoudnessTests testOtherSampleRate]' passed (0.095 seconds).
+Test Case '-[CoreTests.LoudnessTests testOtherSampleRate]' passed (0.102 seconds).
 Test Case '-[CoreTests.LoudnessTests testRelativeGateIgnoresQuietPassage]' started.
-Test Case '-[CoreTests.LoudnessTests testRelativeGateIgnoresQuietPassage]' passed (0.575 seconds).
+Test Case '-[CoreTests.LoudnessTests testRelativeGateIgnoresQuietPassage]' passed (0.447 seconds).
 Test Case '-[CoreTests.LoudnessTests testSilenceAndShortSignals]' started.
-Test Case '-[CoreTests.LoudnessTests testSilenceAndShortSignals]' passed (0.094 seconds).
+Test Case '-[CoreTests.LoudnessTests testSilenceAndShortSignals]' passed (0.039 seconds).
 Test Case '-[CoreTests.LoudnessTests testSineLoudness]' started.
-Test Case '-[CoreTests.LoudnessTests testSineLoudness]' passed (0.145 seconds).
+Test Case '-[CoreTests.LoudnessTests testSineLoudness]' passed (0.123 seconds).
 Test Case '-[CoreTests.LoudnessTests testTruePeakEstimateExceedsSamplePeakForIntersamplePeaks]' started.
 Test Case '-[CoreTests.LoudnessTests testTruePeakEstimateExceedsSamplePeakForIntersamplePeaks]' passed (0.000 seconds).
-Test Suite 'LoudnessTests' passed at 2026-12-27 03:09:31.499.
-	 Executed 11 tests, with 0 failures (0 unexpected) in 2.236 (2.238) seconds
-Test Suite 'MIDIFileWriterTests' started at 2026-12-27 03:09:31.499.
+Test Suite 'LoudnessTests' passed at 2026-12-27 03:25:31.442.
+	 Executed 11 tests, with 0 failures (0 unexpected) in 1.876 (1.878) seconds
+Test Suite 'MIDIFileWriterTests' started at 2026-12-27 03:25:31.442.
 Test Case '-[CoreTests.MIDIFileWriterTests testDeltaTimesAndNoteOrder]' started.
 Test Case '-[CoreTests.MIDIFileWriterTests testDeltaTimesAndNoteOrder]' passed (0.001 seconds).
 Test Case '-[CoreTests.MIDIFileWriterTests testDrumsUseChannelTen]' started.
 Test Case '-[CoreTests.MIDIFileWriterTests testDrumsUseChannelTen]' passed (0.003 seconds).
 Test Case '-[CoreTests.MIDIFileWriterTests testHeaderAndMeta]' started.
-Test Case '-[CoreTests.MIDIFileWriterTests testHeaderAndMeta]' passed (0.003 seconds).
+Test Case '-[CoreTests.MIDIFileWriterTests testHeaderAndMeta]' passed (0.002 seconds).
 Test Case '-[CoreTests.MIDIFileWriterTests testTempoAt84]' started.
-Test Case '-[CoreTests.MIDIFileWriterTests testTempoAt84]' passed (0.006 seconds).
+Test Case '-[CoreTests.MIDIFileWriterTests testTempoAt84]' passed (0.002 seconds).
 Test Case '-[CoreTests.MIDIFileWriterTests testTrackChunkLengthsAreConsistent]' started.
-Test Case '-[CoreTests.MIDIFileWriterTests testTrackChunkLengthsAreConsistent]' passed (0.005 seconds).
+Test Case '-[CoreTests.MIDIFileWriterTests testTrackChunkLengthsAreConsistent]' passed (0.002 seconds).
 Test Case '-[CoreTests.MIDIFileWriterTests testVLQ]' started.
 Test Case '-[CoreTests.MIDIFileWriterTests testVLQ]' passed (0.000 seconds).
-Test Suite 'MIDIFileWriterTests' passed at 2026-12-27 03:09:31.517.
-	 Executed 6 tests, with 0 failures (0 unexpected) in 0.017 (0.018) seconds
-Test Suite 'PedalAndOverlapTests' started at 2026-12-27 03:09:31.517.
+Test Suite 'MIDIFileWriterTests' passed at 2026-12-27 03:25:31.453.
+	 Executed 6 tests, with 0 failures (0 unexpected) in 0.011 (0.012) seconds
+Test Suite 'PedalAndOverlapTests' started at 2026-12-27 03:25:31.453.
 Test Case '-[CoreTests.PedalAndOverlapTests testDuplicatedAudioRegionWinsOverlap]' started.
 Test Case '-[CoreTests.PedalAndOverlapTests testDuplicatedAudioRegionWinsOverlap]' passed (0.000 seconds).
 Test Case '-[CoreTests.PedalAndOverlapTests testMidiOverlapsAreLeftAlone]' started.
@@ -176,9 +176,9 @@ Test Case '-[CoreTests.PedalAndOverlapTests testSplitWithPedalUpAddsNothing]' st
 Test Case '-[CoreTests.PedalAndOverlapTests testSplitWithPedalUpAddsNothing]' passed (0.000 seconds).
 Test Case '-[CoreTests.PedalAndOverlapTests testTrimStartCarriesHeldPedal]' started.
 Test Case '-[CoreTests.PedalAndOverlapTests testTrimStartCarriesHeldPedal]' passed (0.000 seconds).
-Test Suite 'PedalAndOverlapTests' passed at 2026-12-27 03:09:31.519.
+Test Suite 'PedalAndOverlapTests' passed at 2026-12-27 03:25:31.455.
 	 Executed 6 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
-Test Suite 'SectionEditTests' started at 2026-12-27 03:09:31.519.
+Test Suite 'SectionEditTests' started at 2026-12-27 03:25:31.455.
 Test Case '-[CoreTests.SectionEditTests testDeleteSectionKeepsPartsOutsideIt]' started.
 Test Case '-[CoreTests.SectionEditTests testDeleteSectionKeepsPartsOutsideIt]' passed (0.000 seconds).
 Test Case '-[CoreTests.SectionEditTests testDuplicateSectionCopyWinsOverSpillingAudio]' started.
@@ -193,14 +193,14 @@ Test Case '-[CoreTests.SectionEditTests testResizingIntroKeepsRegionSpanningVers
 Test Case '-[CoreTests.SectionEditTests testResizingIntroKeepsRegionSpanningVerseToChorus]' passed (0.000 seconds).
 Test Case '-[CoreTests.SectionEditTests testShrinkingSectionRemovesOnlyItsLastBars]' started.
 Test Case '-[CoreTests.SectionEditTests testShrinkingSectionRemovesOnlyItsLastBars]' passed (0.000 seconds).
-Test Suite 'SectionEditTests' passed at 2026-12-27 03:09:31.520.
+Test Suite 'SectionEditTests' passed at 2026-12-27 03:25:31.457.
 	 Executed 7 tests, with 0 failures (0 unexpected) in 0.001 (0.002) seconds
-Test Suite 'SnapTests' started at 2026-12-27 03:09:31.520.
+Test Suite 'SnapTests' started at 2026-12-27 03:25:31.457.
 Test Case '-[CoreTests.SnapTests testSnap]' started.
 Test Case '-[CoreTests.SnapTests testSnap]' passed (0.000 seconds).
-Test Suite 'SnapTests' passed at 2026-12-27 03:09:31.521.
+Test Suite 'SnapTests' passed at 2026-12-27 03:25:31.457.
 	 Executed 1 test, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
-Test Suite 'SongModelTests' started at 2026-12-27 03:09:31.521.
+Test Suite 'SongModelTests' started at 2026-12-27 03:25:31.457.
 Test Case '-[CoreTests.SongModelTests testAddAndDeleteSection]' started.
 Test Case '-[CoreTests.SongModelTests testAddAndDeleteSection]' passed (0.000 seconds).
 Test Case '-[CoreTests.SongModelTests testBeatSecondConversion]' started.
@@ -218,85 +218,85 @@ Test Case '-[CoreTests.SongModelTests testPlaybackNotesFromRegions]' passed (0.0
 Test Case '-[CoreTests.SongModelTests testQuantize]' started.
 Test Case '-[CoreTests.SongModelTests testQuantize]' passed (0.000 seconds).
 Test Case '-[CoreTests.SongModelTests testResizeSection]' started.
-Test Case '-[CoreTests.SongModelTests testResizeSection]' passed (0.001 seconds).
+Test Case '-[CoreTests.SongModelTests testResizeSection]' passed (0.000 seconds).
 Test Case '-[CoreTests.SongModelTests testSplitAudioRegionKeepsTakes]' started.
-Test Case '-[CoreTests.SongModelTests testSplitAudioRegionKeepsTakes]' passed (0.001 seconds).
+Test Case '-[CoreTests.SongModelTests testSplitAudioRegionKeepsTakes]' passed (0.000 seconds).
 Test Case '-[CoreTests.SongModelTests testSplitMidiRegion]' started.
 Test Case '-[CoreTests.SongModelTests testSplitMidiRegion]' passed (0.000 seconds).
 Test Case '-[CoreTests.SongModelTests testTimeSignatureChangeKeepsBars]' started.
 Test Case '-[CoreTests.SongModelTests testTimeSignatureChangeKeepsBars]' passed (0.000 seconds).
-Test Suite 'SongModelTests' passed at 2026-12-27 03:09:31.526.
-	 Executed 12 tests, with 0 failures (0 unexpected) in 0.004 (0.006) seconds
-Test Suite 'StreamingLoudnessTests' started at 2026-12-27 03:09:31.526.
+Test Suite 'SongModelTests' passed at 2026-12-27 03:25:31.459.
+	 Executed 12 tests, with 0 failures (0 unexpected) in 0.001 (0.003) seconds
+Test Suite 'StreamingLoudnessTests' started at 2026-12-27 03:25:31.459.
 Test Case '-[CoreTests.StreamingLoudnessTests testLimiterHighFrequencyAndNoiseWithPreGain]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testLimiterHighFrequencyAndNoiseWithPreGain]' passed (0.329 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testLimiterHighFrequencyAndNoiseWithPreGain]' passed (0.244 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testLimiterHonoursTruePeakCeiling]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testLimiterHonoursTruePeakCeiling]' passed (0.643 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testLimiterHonoursTruePeakCeiling]' passed (0.474 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testLimiterIsDelayCompensated]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testLimiterIsDelayCompensated]' passed (0.005 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testLimiterIsDelayCompensated]' passed (0.002 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testLimiterLeavesQuietSignalUnchanged]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testLimiterLeavesQuietSignalUnchanged]' passed (0.105 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testLimiterLeavesQuietSignalUnchanged]' passed (0.050 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testLimiterOutputDoesNotDependOnChunkSize]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testLimiterOutputDoesNotDependOnChunkSize]' passed (0.492 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testLimiterOutputDoesNotDependOnChunkSize]' passed (0.375 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testNormaliseThenLimitReachesTarget]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testNormaliseThenLimitReachesTarget]' passed (0.958 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testNormaliseThenLimitReachesTarget]' passed (0.795 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterMatchesBatch]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterMatchesBatch]' passed (2.098 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterMatchesBatch]' passed (2.156 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterSilenceAndShort]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterSilenceAndShort]' passed (0.096 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterSilenceAndShort]' passed (0.061 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterSineLevel]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterSineLevel]' passed (0.279 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testStreamingMeterSineLevel]' passed (0.277 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testTruePeakMeterChunkedEqualsWhole]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testTruePeakMeterChunkedEqualsWhole]' passed (0.158 seconds).
+Test Case '-[CoreTests.StreamingLoudnessTests testTruePeakMeterChunkedEqualsWhole]' passed (0.174 seconds).
 Test Case '-[CoreTests.StreamingLoudnessTests testTruePeakMeterFindsIntersamplePeak]' started.
-Test Case '-[CoreTests.StreamingLoudnessTests testTruePeakMeterFindsIntersamplePeak]' passed (0.016 seconds).
-Test Suite 'StreamingLoudnessTests' passed at 2026-12-27 03:09:36.711.
-	 Executed 11 tests, with 0 failures (0 unexpected) in 5.180 (5.184) seconds
-Test Suite 'SunoPackTests' started at 2026-12-27 03:09:36.711.
+Test Case '-[CoreTests.StreamingLoudnessTests testTruePeakMeterFindsIntersamplePeak]' passed (0.013 seconds).
+Test Suite 'StreamingLoudnessTests' passed at 2026-12-27 03:25:36.085.
+	 Executed 11 tests, with 0 failures (0 unexpected) in 4.622 (4.626) seconds
+Test Suite 'SunoPackTests' started at 2026-12-27 03:25:36.085.
 Test Case '-[CoreTests.SunoPackTests testRepeatedSectionsAreNumbered]' started.
-Test Case '-[CoreTests.SunoPackTests testRepeatedSectionsAreNumbered]' passed (0.002 seconds).
+Test Case '-[CoreTests.SunoPackTests testRepeatedSectionsAreNumbered]' passed (0.001 seconds).
 Test Case '-[CoreTests.SunoPackTests testTags]' started.
-Test Case '-[CoreTests.SunoPackTests testTags]' passed (0.002 seconds).
-Test Suite 'SunoPackTests' passed at 2026-12-27 03:09:36.715.
+Test Case '-[CoreTests.SunoPackTests testTags]' passed (0.001 seconds).
+Test Suite 'SunoPackTests' passed at 2026-12-27 03:25:36.089.
 	 Executed 2 tests, with 0 failures (0 unexpected) in 0.003 (0.004) seconds
-Test Suite 'TimingChangeTests' started at 2026-12-27 03:09:36.715.
+Test Suite 'TimingChangeTests' started at 2026-12-27 03:25:36.089.
 Test Case '-[CoreTests.TimingChangeTests testTempoKeepsAudioSeconds]' started.
-Test Case '-[CoreTests.TimingChangeTests testTempoKeepsAudioSeconds]' passed (0.001 seconds).
+Test Case '-[CoreTests.TimingChangeTests testTempoKeepsAudioSeconds]' passed (0.000 seconds).
 Test Case '-[CoreTests.TimingChangeTests testTimeSignatureKeepsAudioLength]' started.
 Test Case '-[CoreTests.TimingChangeTests testTimeSignatureKeepsAudioLength]' passed (0.000 seconds).
-Test Suite 'TimingChangeTests' passed at 2026-12-27 03:09:36.716.
-	 Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.002) seconds
-Test Suite 'TolerantDecodingTests' started at 2026-12-27 03:09:36.716.
+Test Suite 'TimingChangeTests' passed at 2026-12-27 03:25:36.090.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'TolerantDecodingTests' started at 2026-12-27 03:25:36.090.
 Test Case '-[CoreTests.TolerantDecodingTests testDemoRoundTripIsStable]' started.
-Test Case '-[CoreTests.TolerantDecodingTests testDemoRoundTripIsStable]' passed (0.006 seconds).
+Test Case '-[CoreTests.TolerantDecodingTests testDemoRoundTripIsStable]' passed (0.004 seconds).
 Test Case '-[CoreTests.TolerantDecodingTests testMalformedEssentialFieldIsRejected]' started.
 Test Case '-[CoreTests.TolerantDecodingTests testMalformedEssentialFieldIsRejected]' passed (0.001 seconds).
 Test Case '-[CoreTests.TolerantDecodingTests testMigrationSetsCurrentVersion]' started.
-Test Case '-[CoreTests.TolerantDecodingTests testMigrationSetsCurrentVersion]' passed (0.002 seconds).
+Test Case '-[CoreTests.TolerantDecodingTests testMigrationSetsCurrentVersion]' passed (0.000 seconds).
 Test Case '-[CoreTests.TolerantDecodingTests testMissingOptionalFieldsUseDefaults]' started.
-Test Case '-[CoreTests.TolerantDecodingTests testMissingOptionalFieldsUseDefaults]' passed (0.001 seconds).
-Test Suite 'TolerantDecodingTests' passed at 2026-12-27 03:09:36.727.
-	 Executed 4 tests, with 0 failures (0 unexpected) in 0.009 (0.011) seconds
-Test Suite 'TrimTests' started at 2026-12-27 03:09:36.728.
+Test Case '-[CoreTests.TolerantDecodingTests testMissingOptionalFieldsUseDefaults]' passed (0.000 seconds).
+Test Suite 'TolerantDecodingTests' passed at 2026-12-27 03:25:36.095.
+	 Executed 4 tests, with 0 failures (0 unexpected) in 0.005 (0.006) seconds
+Test Suite 'TrimTests' started at 2026-12-27 03:25:36.095.
 Test Case '-[CoreTests.TrimTests testTrimEnd]' started.
 Test Case '-[CoreTests.TrimTests testTrimEnd]' passed (0.000 seconds).
 Test Case '-[CoreTests.TrimTests testTrimStartAudioAdjustsOffset]' started.
 Test Case '-[CoreTests.TrimTests testTrimStartAudioAdjustsOffset]' passed (0.000 seconds).
 Test Case '-[CoreTests.TrimTests testTrimStartMidi]' started.
 Test Case '-[CoreTests.TrimTests testTrimStartMidi]' passed (0.000 seconds).
-Test Suite 'TrimTests' passed at 2026-12-27 03:09:36.729.
-	 Executed 3 tests, with 0 failures (0 unexpected) in 0.001 (0.002) seconds
-Test Suite 'UndoStackTests' started at 2026-12-27 03:09:36.729.
+Test Suite 'TrimTests' passed at 2026-12-27 03:25:36.096.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'UndoStackTests' started at 2026-12-27 03:25:36.096.
 Test Case '-[CoreTests.UndoStackTests testUndoDepthOfFifty]' started.
 Test Case '-[CoreTests.UndoStackTests testUndoDepthOfFifty]' passed (0.000 seconds).
 Test Case '-[CoreTests.UndoStackTests testUndoRedo]' started.
 Test Case '-[CoreTests.UndoStackTests testUndoRedo]' passed (0.000 seconds).
-Test Suite 'UndoStackTests' passed at 2026-12-27 03:09:36.731.
-	 Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
-Test Suite 'CoreTestsPackageTests.xctest' passed at 2026-12-27 03:09:36.731.
-	 Executed 96 tests, with 0 failures (0 unexpected) in 7.494 (7.516) seconds
-Test Suite 'All tests' passed at 2026-12-27 03:09:36.731.
-	 Executed 96 tests, with 0 failures (0 unexpected) in 7.494 (7.520) seconds
+Test Suite 'UndoStackTests' passed at 2026-12-27 03:25:36.097.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'CoreTestsPackageTests.xctest' passed at 2026-12-27 03:25:36.097.
+	 Executed 96 tests, with 0 failures (0 unexpected) in 6.559 (6.575) seconds
+Test Suite 'All tests' passed at 2026-12-27 03:25:36.097.
+	 Executed 96 tests, with 0 failures (0 unexpected) in 6.559 (6.577) seconds
 ◇ Test run started.
 ↳ Testing Library Version: 1501
 ↳ Target Platform: arm64e-apple-macos14.0
