@@ -2,6 +2,13 @@ import SwiftUI
 
 struct ChartScreen: View {
     @ObservedObject var session: ProjectSession
+    /// The playing bar is published here, not by the session.
+    @ObservedObject var transport: TransportModel
+
+    init(session: ProjectSession) {
+        self.session = session
+        self.transport = session.transport
+    }
 
     var body: some View {
         let song = session.song
@@ -28,7 +35,7 @@ struct ChartScreen: View {
                 .frame(maxWidth: 900, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
-            .onChange(of: session.playingBar) { _, bar in
+            .onChange(of: transport.playingBar) { _, bar in
                 guard session.isPlaying, bar >= 0 else { return }
                 if let i = lines.firstIndex(where: { l in l.bars.contains { $0.bar == bar } }) {
                     withAnimation { proxy.scrollTo(i, anchor: .center) }
@@ -40,6 +47,14 @@ struct ChartScreen: View {
 
 struct ChartLineView: View {
     @ObservedObject var session: ProjectSession
+    @ObservedObject var transport: TransportModel
+
+    init(session: ProjectSession, line: ChartLine, song: Song) {
+        self.session = session
+        self.transport = session.transport
+        self.line = line
+        self.song = song
+    }
     var line: ChartLine
     var song: Song
 
@@ -72,7 +87,7 @@ struct ChartLineView: View {
     }
 
     private func barCell(_ bar: ChartBar) -> some View {
-        let active = session.isPlaying && session.playingBar == bar.bar
+        let active = session.isPlaying && transport.playingBar == bar.bar
         return ZStack(alignment: .topLeading) {
             Rectangle().fill(active ? Theme.red.opacity(0.12) : Color.clear)
             HStack(spacing: 10) {

@@ -5,6 +5,8 @@ struct RulerView: View {
     @ObservedObject var session: ProjectSession
     var width: CGFloat
     @State var cycleDragStart: Int?
+    /// Where the cycle drag began; a different start means a new drag (an interrupted one never ended).
+    @State var cycleDragOrigin: CGPoint?
 
     var body: some View {
         let song = session.song
@@ -28,10 +30,13 @@ struct RulerView: View {
         let y = TimelineMetrics.sectionRow + TimelineMetrics.chordRow
         let barPx = ppb * bpb
         let labelEvery = barPx < 28 ? 4 : (barPx < 56 ? 2 : 1)
-        return Canvas { ctx, size in
-            let bars = Int(size.width / max(barPx, 1)) + 1
-            for b in 0...bars {
-                let x = CGFloat(b) * barPx
+        let barStep = max(barPx, 1)
+        return TiledCanvas(width: width) { ctx, size, range in
+            let first = max(0, Int(floor(range.lowerBound / barStep)) - 1)
+            let last = Int(ceil(range.upperBound / barStep))
+            guard last >= first else { return }
+            for b in first...last {
+                let x = CGFloat(b) * barStep
                 var line = Path()
                 line.move(to: CGPoint(x: x, y: y + 4))
                 line.addLine(to: CGPoint(x: x, y: y + TimelineMetrics.numberRow))
@@ -92,14 +97,17 @@ struct RulerView: View {
         let slotWidth = CGFloat(half) * ppb
         let y = TimelineMetrics.sectionRow
         return ZStack(alignment: .topLeading) {
-            ForEach(0..<slotCount, id: \.self) { i in
-                let beat = Double(i) * half
-                Color.clear
-                    .frame(width: slotWidth, height: TimelineMetrics.chordRow)
-                    .contentShape(Rectangle())
-                    .offset(x: CGFloat(i) * slotWidth)
-                    .onTapGesture { session.sheet = .chord(beat) }
-            }
+            // One tap area for the whole row (not one view per half bar): the tap picks the half bar.
+            Color.clear
+                .frame(width: width, height: TimelineMetrics.chordRow)
+                .contentShape(Rectangle())
+                .gesture(
+                    SpatialTapGesture().onEnded { value in
+                        guard slotWidth > 0 else { return }
+                        let i = min(slotCount - 1, max(0, Int(floor(value.location.x / slotWidth))))
+                        session.sheet = .chord(Double(i) * half)
+                    }
+                )
             ForEach(song.chords) { e in
                 ChordText(chord: e.chord, size: 20, color: Theme.ink)
                     .padding(.leading, 4)
@@ -135,7 +143,10 @@ struct RulerView: View {
             DragGesture(minimumDistance: 4)
                 .onChanged { value in
                     guard barPx > 1 else { return }
-                    if cycleDragStart == nil { cycleDragStart = Int(floor(value.startLocation.x / barPx)) }
+                    if cycleDragStart == nil || cycleDragOrigin != value.startLocation {
+                        cycleDragStart = Int(floor(value.startLocation.x / barPx))
+                        cycleDragOrigin = value.startLocation
+                    }
                     let startBar = cycleDragStart ?? 0
                     let currentBar = Int(floor(value.location.x / barPx))
                     let a = max(0, min(startBar, currentBar))
@@ -143,7 +154,10 @@ struct RulerView: View {
                     session.setCycle(startBar: a, endBar: b)
                     session.cycleOn = true
                 }
-                .onEnded { _ in cycleDragStart = nil }
+                .onEnded { _ in
+                    cycleDragStart = nil
+                    cycleDragOrigin = nil
+                }
         )
     }
 }

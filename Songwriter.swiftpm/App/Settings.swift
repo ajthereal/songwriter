@@ -45,8 +45,7 @@ enum SnapMode: String, CaseIterable, Identifiable {
         }
     }
     func snap(_ value: Double, beatsPerBar: Double) -> Double {
-        guard let g = grid(beatsPerBar: beatsPerBar) else { return value }
-        return (value / g).rounded() * g
+        Snap.nearest(value, grid: grid(beatsPerBar: beatsPerBar))
     }
 }
 

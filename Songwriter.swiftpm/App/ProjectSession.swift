@@ -34,6 +34,52 @@ final class MeterModel: ObservableObject {
     @Published var level: Float = 0
 }
 
+/// The transport position shown while playing. Kept apart from the session so the bar counter ticking
+/// does not make every view that observes the session (timeline lanes, ruler, headers) render again.
+final class TransportModel: ObservableObject {
+    /// The bar under the playhead while playing (0-based, -1 during a count-in).
+    /// The bar under the playhead while playing; published by `transport`, not by the session.
+    var playingBar: Int {
+        get { transport.playingBar }
+        set { if transport.playingBar != newValue { transport.playingBar = newValue } }
+    }
+}
+
+/// Remembers generated follow-chords parts so the timeline and the piano roll do not run the band
+/// generator on every draw. A part is reused while its inputs (chords, sections without their lyrics,
+/// time signature, song length, instrument and style) are the same. Main thread only.
+final class BandPartCache {
+    private struct Key: Equatable {
+        var chords: [ChordEvent]
+        var sections: [SongSection]
+        var timeSignature: TimeSignature
+        var totalBars: Int
+        var instrument: InstrumentKind
+        var style: BandStyle
+    }
+
+    private var entries: [(key: Key, notes: [AbsNote])] = []
+    private let limit = 24
+
+    func notes(song: Song, instrument: InstrumentKind, style: BandStyle) -> [AbsNote] {
+        let key = Key(chords: song.chords,
+                      sections: song.sections.map { var s = $0; s.lyrics = ""; return s },
+                      timeSignature: song.timeSignature,
+                      totalBars: song.totalBars,
+                      instrument: instrument,
+                      style: style)
+        if let i = entries.firstIndex(where: { $0.key == key }) {
+            let hit = entries.remove(at: i)
+            entries.append(hit)
+            return hit.notes
+        }
+        let notes = BandGenerator.generate(song: song, instrument: instrument, style: style)
+        entries.append((key, notes))
+        if entries.count > limit { entries.removeFirst(entries.count - limit) }
+        return notes
+    }
+}
+
 /// Thread-safe weak reference to the current engine, for MIDI callbacks on the CoreMIDI thread.
 private final class EngineRef {
     private let lock = NSLock()
@@ -51,6 +97,8 @@ final class ProjectSession: ObservableObject, Identifiable {
     /// Replaced only when the media services were reset.
     private(set) var engine: AudioEngine
     let meter = MeterModel()
+    let transport = TransportModel()
+    let bandCache = BandPartCache()
 
     @Published var song: Song {
         didSet {
@@ -79,7 +127,11 @@ final class ProjectSession: ObservableObject, Identifiable {
     }
     @Published var isPlaying = false
     @Published var isRecording = false
-    @Published var playingBar = 0
+    /// The bar under the playhead while playing; published by `transport`, not by the session.
+    var playingBar: Int {
+        get { transport.playingBar }
+        set { if transport.playingBar != newValue { transport.playingBar = newValue } }
+    }
     @Published var stoppedBeat: Double = 0
     @Published var canUndo = false
     @Published var canRedo = false
@@ -87,6 +139,8 @@ final class ProjectSession: ObservableObject, Identifiable {
     @Published var midiSourceCount = 0
     @Published var sheet: ActiveSheet?
     @Published var rollPxPerBeat: CGFloat = 72
+    /// Height of one piano-roll row (vertical zoom).
+    @Published var rollRowHeight: CGFloat = 18
     @Published var showKeyboard = false
     @Published var showChordPad = true
     @Published var recordStartBeat: Double = 0
@@ -148,6 +202,13 @@ final class ProjectSession: ObservableObject, Identifiable {
         midiSourceCount = midi.sourceCount
 
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tickUI() }
+
+        // Recordings no take uses any more (deleted regions, discarded takes) are removed when the project
+        // opens, before any edit exists that an undo could bring back. Runs on the save queue so it never
+        // races a save.
+        let store = self.store
+        let pid = projectID
+        saveQueue.async { store.cleanUnusedAudio(projectID: pid) }
     }
 
     deinit {
@@ -179,6 +240,10 @@ final class ProjectSession: ObservableObject, Identifiable {
         engine.finishAll { result in
             if let r = result, r.hasRecording { self.commitRecording(r) }
             self.saveNow(synchronous: true)
+            // The undo history ends with the session, so files the saved song no longer uses can go.
+            let store = self.store
+            let pid = self.projectID
+            self.saveQueue.async { store.cleanUnusedAudio(projectID: pid) }
             self.engine.shutdown()
             self.cancellables.removeAll()
             let waiters = self.closeWaiters
@@ -290,6 +355,11 @@ final class ProjectSession: ObservableObject, Identifiable {
               let t = song.tracks.first(where: { $0.id == id }),
               t.kind == .instrument, t.follow else { return nil }
         return t
+    }
+
+    /// The generated part of a follow-chords track (cached).
+    func followNotes(for track: Track) -> [AbsNote] {
+        bandCache.notes(song: song, instrument: track.instrument, style: track.style)
     }
 
     var selectedRegion: (track: Track, region: Region)? {
@@ -484,7 +554,7 @@ final class ProjectSession: ObservableObject, Identifiable {
         }
         let t = min(ProjectSession.tempoRange.upperBound, max(ProjectSession.tempoRange.lowerBound, bpm))
         if t != bpm { ErrorCenter.post("Tempo is limited to 40 to 240 bpm.", warning: true) }
-        editCoalesced("tempo") { $0.tempo = t }
+        editCoalesced("tempo") { $0.setTempo(t) }
     }
 
     /// Call when the tempo slider starts moving (Slider onEditingChanged true).
@@ -505,7 +575,7 @@ final class ProjectSession: ObservableObject, Identifiable {
         }
         guard bpm.isFinite else { return }
         let t = min(ProjectSession.tempoRange.upperBound, max(ProjectSession.tempoRange.lowerBound, bpm))
-        mutate { $0.tempo = t }
+        mutate { $0.setTempo(t) }
     }
 
     /// Call when the slider is released (Slider onEditingChanged false): one undo step, playback follows.

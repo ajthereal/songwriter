@@ -5,6 +5,8 @@ struct SettingsSheet: View {
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) var dismiss
     @State var measured = ""
+    /// Channels the current audio input offers (an interface may have several).
+    @State var inputCount = AudioSessionManager.shared.inputChannelCount
 
     var body: some View {
         VStack(spacing: 0) {
@@ -43,6 +45,11 @@ struct SettingsSheet: View {
                     BluetoothMIDIButton()
                     Text("Audio output: \(AudioSessionManager.shared.outputName). Input: \(AudioSessionManager.shared.inputName).")
                         .font(Theme.ui(15))
+                    if inputCount > 1 {
+                        Picker("Record input", selection: $settings.inputChannel) {
+                            ForEach(0..<inputCount, id: \.self) { i in Text("Input \(i + 1)").tag(i) }
+                        }
+                    }
                 }
                 Section("Sounds and fonts") {
                     Text("Sounds: GeneralUser GS by S. Christian Collins. Fonts: Spectral, Barlow and Barlow Condensed (SIL Open Font License). Licence files are bundled with the app.")
@@ -52,6 +59,11 @@ struct SettingsSheet: View {
             .scrollContentBackground(.hidden)
         }
         .background(Theme.paper)
+        .onAppear {
+            inputCount = AudioSessionManager.shared.inputChannelCount
+            // Keep the picker valid when an interface with fewer inputs is connected now.
+            if inputCount > 1 && settings.inputChannel >= inputCount { settings.inputChannel = 0 }
+        }
     }
 
     private var latencyRows: some View {

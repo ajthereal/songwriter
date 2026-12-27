@@ -3,6 +3,7 @@ import SwiftUI
 struct TrackHeaderView: View {
     @ObservedObject var session: ProjectSession
     var track: Track
+    @State var confirmDelete = false
 
     var body: some View {
         let palette = Theme.palette(track.colorKey)
@@ -24,7 +25,7 @@ struct TrackHeaderView: View {
             }
             .padding(.leading, 10)
             Spacer(minLength: 2)
-            HStack(spacing: -2) {
+            HStack(spacing: 0) {
                 CircleToggle(label: "M", isOn: track.muted, onColor: Theme.muteOn) {
                     session.toggleMute(track.id)
                 }
@@ -46,10 +47,16 @@ struct TrackHeaderView: View {
         .overlay(alignment: .trailing) { Rectangle().fill(Theme.line).frame(width: 1) }
         .contentShape(Rectangle())
         .onTapGesture { session.selectedTrackID = track.id }
-        .onLongPressGesture { session.sheet = .track(track.id) }
+        // Long-press opens this menu (no separate long-press gesture, which fought with it).
         .contextMenu {
             Button("Track settings") { session.sheet = .track(track.id) }
-            Button("Delete track", role: .destructive) { session.sheet = .track(track.id) }
+            Button("Delete track", role: .destructive) { confirmDelete = true }
+        }
+        .confirmationDialog("Delete \(track.name)?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete track", role: .destructive) { session.deleteTrack(track.id) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The track and its regions will be removed. You can undo this.")
         }
     }
 

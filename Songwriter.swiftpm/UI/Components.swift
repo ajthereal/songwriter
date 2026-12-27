@@ -14,7 +14,7 @@ struct CircleToggle: View {
                 .frame(width: 26, height: 26)
                 .background(Circle().fill(isOn ? onColor : Color.clear))
                 .overlay(Circle().stroke(isOn ? onColor : Theme.line, lineWidth: 1.2))
-                .frame(width: 40, height: 44)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -31,7 +31,7 @@ struct ArmButton: View {
                 Circle().stroke(Theme.red, lineWidth: 1.6).frame(width: 24, height: 24)
                 Circle().fill(Theme.red).frame(width: 12, height: 12).opacity(isOn ? 1 : 0.0)
             }
-            .frame(width: 40, height: 44)
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

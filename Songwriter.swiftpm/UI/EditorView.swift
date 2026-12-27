@@ -87,14 +87,20 @@ struct PianoRollView: View {
     var readOnly: Bool = false
     @State var gridIndex = 1
     @State var selectedNote: UUID?
-    @State var origin: Note?
-    @State var velocityTarget: UUID?
     @State var request: ScrollRequest?
-    @State var shownRegion: UUID?
+
+    /// The note (or velocity) being dragged as it was when the drag began, and where the drag began.
+    /// A drag whose start differs is a new drag: SwiftUI drops onEnded when a gesture is interrupted.
+    @State var origin: Note?
+    @State var dragStart: CGPoint?
+    @State var velocityTarget: UUID?
+    @State var velocityStart: CGPoint?
+    /// True while a drag is active; reset by SwiftUI when the gesture ends or is interrupted.
+    @GestureState var dragging = false
 
     static let lowPitch = 24
     static let highPitch = 108
-    static let rowHeight: CGFloat = 13
+    static let rowHeights: [CGFloat] = [14, 18, 24]
     static let keysWidth: CGFloat = 56
     static let rulerHeight: CGFloat = 20
     static let velocityHeight: CGFloat = 52
@@ -102,6 +108,7 @@ struct PianoRollView: View {
 
     var grid: Double { PianoRollView.grids[min(gridIndex, PianoRollView.grids.count - 1)].1 }
     var rowCount: Int { PianoRollView.highPitch - PianoRollView.lowPitch + 1 }
+    var rowHeight: CGFloat { max(10, session.rollRowHeight) }
 
     var body: some View {
         if let region = currentRegion() {
@@ -111,9 +118,17 @@ struct PianoRollView: View {
             }
             .onAppear { scrollToNotes(region) }
             .onChange(of: regionID) { _, _ in
+                abandonDrag()
                 selectedNote = nil
                 if let r = currentRegion() { scrollToNotes(r) }
             }
+            .onChange(of: session.rollRowHeight) { _, _ in
+                if let r = currentRegion() { scrollToNotes(r) }
+            }
+            .onChange(of: dragging) { _, active in
+                if !active { abandonDrag() }
+            }
+            .onDisappear { abandonDrag() }
         } else {
             Color.clear
         }
@@ -123,7 +138,7 @@ struct PianoRollView: View {
     private func currentRegion() -> Region? {
         if !readOnly { return session.song.region(trackID: trackID, regionID: regionID) }
         guard let t = session.song.tracks.first(where: { $0.id == trackID }), t.follow else { return nil }
-        let notes = BandGenerator.generate(song: session.song, instrument: t.instrument, style: t.style)
+        let notes = session.followNotes(for: t)
             .map { Note(pitch: $0.pitch, start: $0.start, length: $0.length, velocity: $0.velocity) }
         return Region(id: t.id, name: t.name, kind: .midi, startBeat: 0,
                       lengthBeats: max(1, session.song.lengthBeats), notes: notes)
@@ -146,7 +161,11 @@ struct PianoRollView: View {
     }
 
     private func yFor(pitch: Int) -> CGFloat {
-        CGFloat(PianoRollView.highPitch - pitch) * PianoRollView.rowHeight
+        CGFloat(PianoRollView.highPitch - pitch) * rowHeight
+    }
+
+    private func pitchAt(y: CGFloat) -> Int {
+        PianoRollView.highPitch - Int(floor(y / rowHeight))
     }
 
     // MARK: Toolbar
@@ -170,6 +189,7 @@ struct PianoRollView: View {
                 .frame(width: 190)
                 quantizeMenu
             }
+            IconButton(systemName: "arrow.up.and.down", label: "Row height") { cycleRowHeight() }
             IconButton(systemName: "minus.magnifyingglass", label: "Zoom out") {
                 session.rollPxPerBeat = max(24, session.rollPxPerBeat / 1.25)
             }
@@ -183,6 +203,12 @@ struct PianoRollView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
+    }
+
+    private func cycleRowHeight() {
+        let all = PianoRollView.rowHeights
+        let i = all.firstIndex(where: { $0 > session.rollRowHeight + 0.5 }) ?? 0
+        session.rollRowHeight = all[i]
     }
 
     private var quantizeMenu: some View {
@@ -205,7 +231,7 @@ struct PianoRollView: View {
     private func roll(_ region: Region) -> some View {
         let ppb = session.rollPxPerBeat
         let width = max(200, CGFloat(region.lengthBeats) * ppb + 40)
-        let height = CGFloat(rowCount) * PianoRollView.rowHeight
+        let height = CGFloat(rowCount) * rowHeight
         return Scroll2D(
             contentSize: CGSize(width: width, height: height),
             leftWidth: PianoRollView.keysWidth,
@@ -223,7 +249,7 @@ struct PianoRollView: View {
     private func gridContent(region: Region, ppb: CGFloat, width: CGFloat, height: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             RollGrid(region: region, ppb: ppb, grid: grid, beatsPerBar: session.song.beatsPerBar,
-                     rowHeight: PianoRollView.rowHeight, lowPitch: PianoRollView.lowPitch, highPitch: PianoRollView.highPitch,
+                     rowHeight: rowHeight, lowPitch: PianoRollView.lowPitch, highPitch: PianoRollView.highPitch,
                      width: width)
                 .frame(width: width, height: height)
                 .contentShape(Rectangle())
@@ -235,6 +261,8 @@ struct PianoRollView: View {
             ForEach(region.notes) { note in
                 noteView(note: note, region: region, ppb: ppb)
             }
+            RollPlayhead(session: session, regionStart: region.startBeat, regionLength: region.lengthBeats,
+                         ppb: ppb, height: height)
         }
         .frame(width: width, height: height, alignment: .topLeading)
     }
@@ -250,13 +278,16 @@ struct PianoRollView: View {
                 .fill(palette.caption.opacity((0.55 + 0.45 * Double(note.velocity) / 127.0) * (readOnly ? 0.55 : 1)))
             RoundedRectangle(cornerRadius: 3)
                 .stroke(selected ? Theme.ink : palette.content, lineWidth: selected ? 2 : 1)
-            Rectangle()
-                .fill(Color.white.opacity(0.001))
-                .frame(width: min(14, w))
-                .contentShape(Rectangle())
-                .gesture(resizeGesture(note: note, ppb: ppb))
+            if !readOnly {
+                // The resize strip takes at most a third of the note, so the rest of it can still be moved.
+                Rectangle()
+                    .fill(Color.white.opacity(0.001))
+                    .frame(width: min(14, w / 3))
+                    .contentShape(Rectangle())
+                    .gesture(resizeGesture(note: note, region: region))
+            }
         }
-        .frame(width: w, height: PianoRollView.rowHeight - 1)
+        .frame(width: w, height: rowHeight - 1)
         .contentShape(Rectangle())
         .offset(x: x, y: y)
         .onTapGesture(count: 2) { deleteNote(note.id) }
@@ -264,25 +295,56 @@ struct PianoRollView: View {
             selectedNote = note.id
             session.engine.audition(trackID: trackID, pitches: [note.pitch], velocity: note.velocity, duration: 0.3)
         }
-        .gesture(moveGesture(note: note, ppb: ppb))
+        .gesture(moveGesture(note: note, region: region))
     }
 
     // MARK: Gestures
 
-    private func moveGesture(note: Note, ppb: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 4)
+    /// Snaps a position inside the region (beats from the region start) to the song's grid, which is
+    /// the grid the lines are drawn on, so notes land on the lines even when the region starts off the grid.
+    private func snapToSongGrid(_ rel: Double, regionStart: Double, grid g: Double) -> Double {
+        Snap.nearest(regionStart + rel, grid: g) - regionStart
+    }
+
+    private func beginDrag(_ note: Note, at start: CGPoint) {
+        origin = note
+        dragStart = start
+        selectedNote = note.id
+        session.beginGesture()
+    }
+
+    private func endDrag() {
+        guard origin != nil || velocityTarget != nil else { return }
+        origin = nil
+        dragStart = nil
+        velocityTarget = nil
+        velocityStart = nil
+        session.endGesture()
+    }
+
+    /// A drag ended without onEnded (interrupted): undo what it changed and record nothing.
+    private func abandonDrag() {
+        guard origin != nil || velocityTarget != nil else { return }
+        origin = nil
+        dragStart = nil
+        velocityTarget = nil
+        velocityStart = nil
+        session.cancelGesture()
+    }
+
+    private func moveGesture(note: Note, region: Region) -> some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .updating($dragging) { _, state, _ in state = true }
             .onChanged { value in
                 if readOnly { return }
-                if origin == nil {
-                    origin = note
-                    selectedNote = note.id
-                    session.beginGesture()
-                }
+                if origin == nil || dragStart != value.startLocation { beginDrag(note, at: value.startLocation) }
                 guard let o = origin else { return }
+                let ppb = session.rollPxPerBeat
+                guard ppb > 0 else { return }
                 let g = grid
-                var start = ((o.start + Double(value.translation.width / ppb)) / g).rounded() * g
-                start = max(0, start)
-                let dp = Int((-value.translation.height / PianoRollView.rowHeight).rounded())
+                let regionStart = region.startBeat
+                let start = max(0, snapToSongGrid(o.start + Double(value.translation.width / ppb), regionStart: regionStart, grid: g))
+                let dp = Int((-value.translation.height / rowHeight).rounded())
                 let pitch = max(PianoRollView.lowPitch, min(PianoRollView.highPitch, o.pitch + dp))
                 session.updateRegion(trackID: trackID, regionID: regionID, undo: false) { r in
                     if let i = r.notes.firstIndex(where: { $0.id == o.id }) {
@@ -292,24 +354,21 @@ struct PianoRollView: View {
                     }
                 }
             }
-            .onEnded { _ in
-                origin = nil
-                session.endGesture()
-            }
+            .onEnded { _ in endDrag() }
     }
 
-    private func resizeGesture(note: Note, ppb: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 2)
+    private func resizeGesture(note: Note, region: Region) -> some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .updating($dragging) { _, state, _ in state = true }
             .onChanged { value in
                 if readOnly { return }
-                if origin == nil {
-                    origin = note
-                    selectedNote = note.id
-                    session.beginGesture()
-                }
+                if origin == nil || dragStart != value.startLocation { beginDrag(note, at: value.startLocation) }
                 guard let o = origin else { return }
+                let ppb = session.rollPxPerBeat
+                guard ppb > 0 else { return }
                 let g = grid
-                let end = ((o.start + o.length + Double(value.translation.width / ppb)) / g).rounded() * g
+                let end = snapToSongGrid(o.start + o.length + Double(value.translation.width / ppb),
+                                         regionStart: region.startBeat, grid: g)
                 let length = max(g, end - o.start)
                 session.updateRegion(trackID: trackID, regionID: regionID, undo: false) { r in
                     if let i = r.notes.firstIndex(where: { $0.id == o.id }) {
@@ -318,20 +377,18 @@ struct PianoRollView: View {
                     }
                 }
             }
-            .onEnded { _ in
-                origin = nil
-                session.endGesture()
-            }
+            .onEnded { _ in endDrag() }
     }
 
     // MARK: Edits
 
     private func addNote(at location: CGPoint, region: Region, ppb: CGFloat) {
         if readOnly { return }
-        let pitch = PianoRollView.highPitch - Int(floor(location.y / PianoRollView.rowHeight))
-        guard pitch >= PianoRollView.lowPitch, pitch <= PianoRollView.highPitch else { return }
+        let pitch = pitchAt(y: location.y)
+        guard pitch >= PianoRollView.lowPitch, pitch <= PianoRollView.highPitch, ppb > 0 else { return }
         let g = grid
-        let start = max(0, (Double(location.x / ppb) / g).rounded(.down) * g)
+        // The grid cell under the finger, on the song's grid.
+        let start = max(0, Snap.down(region.startBeat + Double(location.x / ppb), grid: g) - region.startBeat)
         let note = Note(pitch: pitch, start: start, length: g, velocity: 90)
         session.updateRegion(trackID: trackID, regionID: regionID) { r in
             r.notes.append(note)
@@ -353,22 +410,33 @@ struct PianoRollView: View {
         if let id = selectedNote { deleteNote(id) }
     }
 
+    /// Quantizes on the song's grid (the drawn lines), not on a grid that starts at the region start.
     private func quantize(_ g: Double) {
         if readOnly { return }
         session.updateRegion(trackID: trackID, regionID: regionID) { r in
-            r.notes = Quantizer.quantize(r.notes, grid: g)
+            let offset = r.startBeat
+            let shifted = r.notes.map { n -> Note in
+                var m = n
+                m.start += offset
+                return m
+            }
+            r.notes = Quantizer.quantize(shifted, grid: g).map { n -> Note in
+                var m = n
+                m.start = max(0, n.start - offset)
+                return m
+            }
         }
     }
 
     // MARK: Keys, ruler, velocity
 
     private func keys(height: CGFloat) -> some View {
-        RollKeys(rowHeight: PianoRollView.rowHeight, lowPitch: PianoRollView.lowPitch, highPitch: PianoRollView.highPitch)
+        RollKeys(rowHeight: rowHeight, lowPitch: PianoRollView.lowPitch, highPitch: PianoRollView.highPitch)
             .frame(width: PianoRollView.keysWidth, height: height)
             .contentShape(Rectangle())
             .gesture(
                 SpatialTapGesture().onEnded { value in
-                    let pitch = PianoRollView.highPitch - Int(floor(value.location.y / PianoRollView.rowHeight))
+                    let pitch = pitchAt(y: value.location.y)
                     if pitch >= PianoRollView.lowPitch && pitch <= PianoRollView.highPitch {
                         session.engine.audition(trackID: trackID, pitches: [pitch], velocity: 90, duration: 0.4)
                     }
@@ -379,17 +447,19 @@ struct PianoRollView: View {
     private func beatRuler(region: Region, ppb: CGFloat, width: CGFloat) -> some View {
         let bpb = session.song.beatsPerBar
         let startBeat = region.startBeat
-        return Canvas { ctx, size in
-            let first = Int(floor(startBeat))
-            let last = Int(ceil(startBeat + Double(size.width / ppb))) + 1
-            for b in first...max(first, last) {
-                let x = CGFloat(Double(b) - startBeat) * ppb
+        let p = max(ppb, 0.0001)
+        return TiledCanvas(width: width) { ctx, size, range in
+            let first = Int(floor(startBeat + Double(range.lowerBound / p))) - 1
+            let last = Int(ceil(startBeat + Double(range.upperBound / p))) + 1
+            guard last >= first else { return }
+            for b in first...last {
+                let x = CGFloat(Double(b) - startBeat) * p
                 if x < 0 { continue }
                 let isBar = abs(Double(b) / bpb - (Double(b) / bpb).rounded()) < 1e-6
-                var p = Path()
-                p.move(to: CGPoint(x: x, y: isBar ? 2 : size.height - 6))
-                p.addLine(to: CGPoint(x: x, y: size.height))
-                ctx.stroke(p, with: .color(Theme.line), lineWidth: 1)
+                var path = Path()
+                path.move(to: CGPoint(x: x, y: isBar ? 2 : size.height - 6))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+                ctx.stroke(path, with: .color(Theme.line), lineWidth: 1)
                 if isBar {
                     let bar = Int((Double(b) / bpb).rounded()) + 1
                     ctx.draw(Text("\(bar)").font(Theme.condensed(11)).foregroundColor(Theme.ink2), at: CGPoint(x: x + 3, y: 9), anchor: .leading)
@@ -402,18 +472,21 @@ struct PianoRollView: View {
 
     private func velocityLane(region: Region, ppb: CGFloat, width: CGFloat) -> some View {
         let h = PianoRollView.velocityHeight
+        let notes = region.notes
+        let selected = selectedNote
         return ZStack(alignment: .topLeading) {
             Theme.panel
-            Canvas { ctx, size in
-                for n in region.notes {
+            TiledCanvas(width: width) { ctx, size, range in
+                for n in notes {
                     let x = CGFloat(n.start) * ppb
+                    if x > range.upperBound || x + 5 < range.lowerBound { continue }
                     let bh = CGFloat(n.velocity) / 127.0 * (size.height - 8)
                     let rect = CGRect(x: x, y: size.height - bh - 2, width: 5, height: bh)
-                    ctx.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(n.id == selectedNote ? Theme.red : Theme.ink2))
+                    ctx.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(n.id == selected ? Theme.red : Theme.ink2))
                 }
                 var top = Path()
-                top.move(to: CGPoint(x: 0, y: 0.5))
-                top.addLine(to: CGPoint(x: size.width, y: 0.5))
+                top.move(to: CGPoint(x: range.lowerBound, y: 0.5))
+                top.addLine(to: CGPoint(x: range.upperBound, y: 0.5))
                 ctx.stroke(top, with: .color(Theme.line), lineWidth: 1)
             }
             .frame(width: width, height: h)
@@ -422,13 +495,16 @@ struct PianoRollView: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($dragging) { _, state, _ in state = true }
                 .onChanged { value in
                     if readOnly { return }
-                    if velocityTarget == nil {
-                        let x = Double(value.startLocation.x / ppb)
+                    if velocityTarget == nil || velocityStart != value.startLocation {
+                        velocityTarget = nil
+                        let x = Double(value.startLocation.x / max(ppb, 0.0001))
                         let nearest = region.notes.min { abs($0.start - x) < abs($1.start - x) }
                         if let n = nearest, abs(n.start - x) * Double(ppb) < 18 {
                             velocityTarget = n.id
+                            velocityStart = value.startLocation
                             selectedNote = n.id
                             session.beginGesture()
                         } else {
@@ -442,11 +518,30 @@ struct PianoRollView: View {
                         if let i = r.notes.firstIndex(where: { $0.id == id }) { r.notes[i].velocity = vel }
                     }
                 }
-                .onEnded { _ in
-                    velocityTarget = nil
-                    session.endGesture()
-                }
+                .onEnded { _ in endDrag() }
         )
+    }
+}
+
+/// The playhead in the piano roll while playing.
+struct RollPlayhead: View {
+    @ObservedObject var session: ProjectSession
+    var regionStart: Double
+    var regionLength: Double
+    var ppb: CGFloat
+    var height: CGFloat
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !session.isPlaying)) { _ in
+            let rel = session.displayBeat() - regionStart
+            if session.isPlaying && rel >= 0 && rel <= regionLength {
+                Rectangle()
+                    .fill(Theme.red)
+                    .frame(width: 1.5, height: height)
+                    .offset(x: CGFloat(rel) * ppb - 0.75)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -461,29 +556,39 @@ struct RollGrid: View {
     var width: CGFloat
 
     var body: some View {
-        Canvas { ctx, size in
+        let lowPitch = self.lowPitch
+        let highPitch = self.highPitch
+        let rowHeight = self.rowHeight
+        let startBeat = region.startBeat
+        let lengthBeats = region.lengthBeats
+        let grid = max(self.grid, 1e-3)
+        let ppb = max(self.ppb, 0.0001)
+        let bpb = beatsPerBar
+        return TiledCanvas(width: width) { ctx, size, range in
             let black: Set<Int> = [1, 3, 6, 8, 10]
+            let x0 = range.lowerBound
+            let tw = range.upperBound - range.lowerBound
             for p in lowPitch...highPitch {
                 let y = CGFloat(highPitch - p) * rowHeight
                 let isBlack = black.contains(p % 12)
-                let rect = CGRect(x: 0, y: y, width: size.width, height: rowHeight)
+                let rect = CGRect(x: x0, y: y, width: tw, height: rowHeight)
                 ctx.fill(Path(rect), with: .color(isBlack ? Theme.grid.opacity(0.9) : Theme.paper))
                 if p % 12 == 0 {
                     var line = Path()
-                    line.move(to: CGPoint(x: 0, y: y + rowHeight))
-                    line.addLine(to: CGPoint(x: size.width, y: y + rowHeight))
+                    line.move(to: CGPoint(x: x0, y: y + rowHeight))
+                    line.addLine(to: CGPoint(x: range.upperBound, y: y + rowHeight))
                     ctx.stroke(line, with: .color(Theme.line), lineWidth: 1)
                 }
             }
-            // Time lines follow the absolute beat grid.
-            let startBeat = region.startBeat
-            let total = Double(size.width / ppb)
-            var b = (floor(startBeat / grid) * grid)
-            while b - startBeat <= total + grid {
+            // Time lines follow the song's beat grid (absolute beats), like the quantize and snapping.
+            let fromBeat = startBeat + Double(x0 / ppb)
+            let toBeat = startBeat + Double(range.upperBound / ppb)
+            var b = floor(fromBeat / grid) * grid
+            while b <= toBeat + grid {
                 let x = CGFloat(b - startBeat) * ppb
                 if x >= 0 {
                     let onBeat = abs(b - b.rounded()) < 1e-6
-                    let onBar = onBeat && abs(b / beatsPerBar - (b / beatsPerBar).rounded()) < 1e-6
+                    let onBar = onBeat && abs(b / bpb - (b / bpb).rounded()) < 1e-6
                     var line = Path()
                     line.move(to: CGPoint(x: x, y: 0))
                     line.addLine(to: CGPoint(x: x, y: size.height))
@@ -493,12 +598,18 @@ struct RollGrid: View {
                 b += grid
             }
             // End of region
-            let endX = CGFloat(region.lengthBeats) * ppb
-            var endLine = Path()
-            endLine.move(to: CGPoint(x: endX, y: 0))
-            endLine.addLine(to: CGPoint(x: endX, y: size.height))
-            ctx.stroke(endLine, with: .color(Theme.red.opacity(0.6)), lineWidth: 1.5)
-            ctx.fill(Path(CGRect(x: endX, y: 0, width: max(0, size.width - endX), height: size.height)), with: .color(Theme.panel.opacity(0.55)))
+            let endX = CGFloat(lengthBeats) * ppb
+            if endX <= range.upperBound + 2 {
+                var endLine = Path()
+                endLine.move(to: CGPoint(x: endX, y: 0))
+                endLine.addLine(to: CGPoint(x: endX, y: size.height))
+                ctx.stroke(endLine, with: .color(Theme.red.opacity(0.6)), lineWidth: 1.5)
+            }
+            let shadeFrom = max(endX, x0)
+            if shadeFrom < range.upperBound {
+                ctx.fill(Path(CGRect(x: shadeFrom, y: 0, width: range.upperBound - shadeFrom, height: size.height)),
+                         with: .color(Theme.panel.opacity(0.55)))
+            }
         }
     }
 }

@@ -9,9 +9,7 @@ struct ChordPickerSheet: View {
     @State var loaded = false
     @Environment(\.dismiss) var dismiss
 
-    var flats: Bool { session.song.key.usesFlats }
-
-    var chord: Chord { Chord(root: root, quality: quality, bass: bass, flats: flats) }
+    var chord: Chord { session.song.key.spelledChord(root: root, quality: quality, bass: bass) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -112,7 +110,8 @@ struct ChordPickerSheet: View {
     }
 
     private func noteGrid(selection: Binding<Int>, allowNone: Bool) -> some View {
-        let names = (0..<12).map { NoteName.display(NoteName.name($0, flats: flats)) }
+        let key = session.song.key
+        let names = (0..<12).map { NoteName.display(NoteName.name($0, flats: key.spellsWithFlats(root: $0))) }
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 7), spacing: 8) {
             if allowNone {
                 choice(title: "None", selected: selection.wrappedValue < 0) { selection.wrappedValue = -1 }

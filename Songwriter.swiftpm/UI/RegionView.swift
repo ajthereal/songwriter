@@ -1,26 +1,37 @@
 import SwiftUI
 
+/// One region on a lane. Gets plain values from its lane and never observes the session, so it renders
+/// again only when its lane's content changed.
 struct RegionView: View {
-    @ObservedObject var session: ProjectSession
-    var track: Track
+    /// Used for actions only.
+    let session: ProjectSession
+    var trackID: UUID
+    var isDrums: Bool
     var region: Region
     var palette: TrackPalette
-    @ObservedObject var waves = WaveformStore.shared
-    @State var original: Region?
+    var ppb: CGFloat
+    var secondsPerBeat: Double
+    var selected: Bool
+    var audioDir: URL
 
-    var selected: Bool { session.selectedRegionID == region.id }
+    /// The region as it was when the current drag began (nil when no drag is open).
+    @State var original: Region?
+    /// Where the current drag began (global). A drag whose start differs is a new drag: the old one
+    /// never ended (SwiftUI drops onEnded when a gesture is interrupted, for example by a sheet).
+    @State var dragStart: CGPoint?
+    /// True while a drag is active; SwiftUI resets it by itself when the gesture ends or is interrupted.
+    @GestureState var dragging = false
 
     var body: some View {
-        let ppb = session.pxPerBeat
         let w = max(8, CGFloat(region.lengthBeats) * ppb)
         let h = TimelineMetrics.trackHeight - 8
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 5).fill(palette.body)
-            regionContent(width: w, height: h)
+            regionContent(width: w)
             caption
             RoundedRectangle(cornerRadius: 5)
                 .stroke(selected ? Theme.ink : palette.caption.opacity(0.55), lineWidth: selected ? 2 : 1)
-            if selected {
+            if selected && w >= 30 {
                 handles(width: w)
             }
         }
@@ -29,6 +40,10 @@ struct RegionView: View {
         .contentShape(Rectangle())
         .offset(x: CGFloat(region.startBeat) * ppb, y: 4)
         .gesture(moveGesture)
+        .onChange(of: dragging) { _, active in
+            if !active { abandonDragIfOpen() }
+        }
+        .onDisappear { abandonDragIfOpen() }
     }
 
     private var caption: some View {
@@ -52,104 +67,153 @@ struct RegionView: View {
     }
 
     @ViewBuilder
-    private func regionContent(width: CGFloat, height: CGFloat) -> some View {
+    private func regionContent(width: CGFloat) -> some View {
         if region.kind == .midi {
             MiniNotes(notes: region.notes.map { MiniNote(start: $0.start, length: $0.length, pitch: $0.pitch) },
-                      ppb: session.pxPerBeat, color: palette.content, isDrums: track.instrument.isDrums)
+                      ppb: ppb, color: palette.content, isDrums: isDrums, width: width)
                 .padding(.top, 16)
         } else {
-            WaveformShape(region: region, ppb: session.pxPerBeat, spb: session.song.secondsPerBeat,
-                          peaks: peaksForRegion, color: palette.content)
+            AudioRegionWave(region: region, ppb: ppb, spb: secondsPerBeat, dir: audioDir,
+                            color: palette.content, width: width)
                 .padding(.top, 16)
         }
-    }
-
-    private var peaksForRegion: [Float]? {
-        guard let take = region.activeTakeValue else { return nil }
-        _ = waves.version
-        return waves.peaks(dir: session.audioDir, fileName: take.fileName)
     }
 
     // MARK: Gestures
 
+    /// Starts tracking a drag. Local state left from a drag whose end never arrived is replaced;
+    /// beginGesture commits a gesture the session still has open.
+    private func beginDrag(at start: CGPoint) {
+        original = region
+        dragStart = start
+        session.beginGesture()
+    }
+
+    private func needsBegin(_ start: CGPoint) -> Bool {
+        original == nil || dragStart != start
+    }
+
+    /// The gesture ended without onEnded (interrupted): put the region back and record nothing.
+    private func abandonDragIfOpen() {
+        guard original != nil else { return }
+        original = nil
+        dragStart = nil
+        session.cancelGesture()
+    }
+
+    /// The drag ended normally: on an audio track the moved or trimmed region wins over regions under it,
+    /// inside the same undo step.
+    private func finishDrag() {
+        guard original != nil else { return }
+        original = nil
+        dragStart = nil
+        if region.kind == .audio {
+            let tid = trackID
+            let rid = region.id
+            session.mutate { $0.resolveAudioOverlaps(trackID: tid, keeping: rid) }
+        }
+        session.endGesture()
+    }
+
+    private var grid: Double? {
+        session.snap.grid(beatsPerBar: session.song.beatsPerBar)
+    }
+
     private var moveGesture: some Gesture {
         LongPressGesture(minimumDuration: 0.22, maximumDistance: 14)
-            .sequenced(before: DragGesture(minimumDistance: 0))
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+            .updating($dragging) { value, state, _ in
+                if case .second(true, _?) = value { state = true }
+            }
             .onChanged { value in
-                if case .second(true, let drag?) = value {
-                    if original == nil {
-                        original = region
-                        session.beginGesture()
-                        session.selectRegion(trackID: track.id, regionID: region.id)
-                    }
-                    guard let o = original else { return }
-                    let delta = Double(drag.translation.width / session.pxPerBeat)
-                    var start = session.snap.snap(o.startBeat + delta, beatsPerBar: session.song.beatsPerBar)
-                    start = max(0, start)
-                    session.updateRegion(trackID: track.id, regionID: region.id, undo: false) { $0.startBeat = start }
+                guard case .second(true, let drag?) = value else { return }
+                if needsBegin(drag.startLocation) {
+                    beginDrag(at: drag.startLocation)
+                    session.selectRegion(trackID: trackID, regionID: region.id)
                 }
+                guard let o = original else { return }
+                let p = session.pxPerBeat
+                guard p > 0 else { return }
+                let delta = Double(drag.translation.width / p)
+                let start = Snap.position(o.startBeat + delta, grid: grid)
+                session.updateRegion(trackID: trackID, regionID: o.id, undo: false) { $0.startBeat = start }
             }
-            .onEnded { _ in
-                original = nil
-                session.endGesture()
-            }
+            .onEnded { _ in finishDrag() }
     }
 
     private func handles(width: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            handle(isLeft: true)
+        // Each handle takes at most a quarter of the region, so its middle always stays movable.
+        let hw = max(10, min(22, width / 4))
+        return HStack(spacing: 0) {
+            handle(isLeft: true, width: hw)
             Spacer(minLength: 0)
-            handle(isLeft: false)
+            handle(isLeft: false, width: hw)
         }
     }
 
-    private func handle(isLeft: Bool) -> some View {
+    private func handle(isLeft: Bool, width hw: CGFloat) -> some View {
         Rectangle()
             .fill(Color.white.opacity(0.001))
-            .frame(width: 22)
+            .frame(width: hw)
             .overlay(
                 RoundedRectangle(cornerRadius: 2)
                     .fill(Theme.ink.opacity(0.65))
                     .frame(width: 4, height: 22)
-                    .padding(isLeft ? .leading : .trailing, 3),
+                    .padding(isLeft ? .leading : .trailing, min(3, hw / 4)),
                 alignment: isLeft ? .leading : .trailing
             )
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 2)
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .updating($dragging) { _, state, _ in state = true }
                     .onChanged { value in
-                        if original == nil {
-                            original = region
-                            session.beginGesture()
-                        }
+                        if needsBegin(value.startLocation) { beginDrag(at: value.startLocation) }
                         guard let o = original else { return }
-                        let ppb = session.pxPerBeat
-                        let bpb = session.song.beatsPerBar
+                        let p = session.pxPerBeat
+                        guard p > 0 else { return }
                         let spb = session.song.secondsPerBeat
-                        let delta = Double(value.translation.width / ppb)
+                        let delta = Double(value.translation.width / p)
                         if isLeft {
-                            let target = max(0, session.snap.snap(o.startBeat + delta, beatsPerBar: bpb))
-                            session.updateRegion(trackID: track.id, regionID: region.id, undo: false) { r in
+                            let target = Snap.position(o.startBeat + delta, grid: grid)
+                            session.updateRegion(trackID: trackID, regionID: o.id, undo: false) { r in
                                 r = o
                                 r.trimStart(by: target - o.startBeat, secondsPerBeat: spb)
                             }
                         } else {
-                            var end = session.snap.snap(o.endBeat + delta, beatsPerBar: bpb)
+                            var end = Snap.end(o.endBeat + delta, start: o.startBeat, grid: grid)
                             if o.kind == .audio, let take = o.activeTakeValue {
-                                let available = (take.offset + take.duration - take.offset - o.audioOffset) / spb
+                                let available = (take.duration - o.audioOffset) / spb
                                 end = min(end, o.startBeat + max(0.25, available))
                             }
-                            session.updateRegion(trackID: track.id, regionID: region.id, undo: false) { r in
+                            session.updateRegion(trackID: trackID, regionID: o.id, undo: false) { r in
                                 r = o
                                 r.trimEnd(toLength: end - o.startBeat)
                             }
                         }
                     }
-                    .onEnded { _ in
-                        original = nil
-                        session.endGesture()
-                    }
+                    .onEnded { _ in finishDrag() }
             )
+    }
+}
+
+/// The waveform of an audio region; the only part of a lane that watches the waveform cache.
+struct AudioRegionWave: View {
+    var region: Region
+    var ppb: CGFloat
+    var spb: Double
+    var dir: URL
+    var color: Color
+    var width: CGFloat
+    @ObservedObject var waves = WaveformStore.shared
+
+    var body: some View {
+        WaveformShape(region: region, ppb: ppb, spb: spb, peaks: peaks, color: color, width: width)
+    }
+
+    private var peaks: [Float]? {
+        guard let take = region.activeTakeValue else { return nil }
+        _ = waves.version
+        return waves.peaks(dir: dir, fileName: take.fileName)
     }
 }
 
@@ -160,23 +224,29 @@ struct WaveformShape: View {
     var spb: Double
     var peaks: [Float]?
     var color: Color
+    var width: CGFloat
 
     var body: some View {
-        Canvas { ctx, size in
-            guard let peaks = peaks, !peaks.isEmpty, let take = region.activeTakeValue else {
+        let peaks = self.peaks
+        let take = region.activeTakeValue
+        let base = (take?.offset ?? 0) + region.audioOffset
+        let ppb = max(self.ppb, 0.0001)
+        let spb = self.spb
+        let color = self.color
+        return TiledCanvas(width: width) { ctx, size, range in
+            guard let peaks = peaks, !peaks.isEmpty, take != nil else {
                 var mid = Path()
-                mid.move(to: CGPoint(x: 0, y: size.height / 2))
-                mid.addLine(to: CGPoint(x: size.width, y: size.height / 2))
+                mid.move(to: CGPoint(x: range.lowerBound, y: size.height / 2))
+                mid.addLine(to: CGPoint(x: range.upperBound, y: size.height / 2))
                 ctx.stroke(mid, with: .color(color.opacity(0.4)), lineWidth: 1)
                 return
             }
-            let base = take.offset + region.audioOffset
             let bucket = WaveformStore.bucketSeconds
             let midY = size.height / 2
             let step: CGFloat = 2
-            var x: CGFloat = 0
+            var x = floor(range.lowerBound / step) * step
             var path = Path()
-            while x < size.width {
+            while x < min(range.upperBound, size.width) {
                 let t0 = base + Double(x / ppb) * spb
                 let t1 = base + Double((x + step) / ppb) * spb
                 let i0 = max(0, Int(t0 / bucket))

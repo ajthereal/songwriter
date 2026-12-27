@@ -65,8 +65,13 @@ struct TempoSheet: View {
             }
             Slider(value: Binding(
                 get: { session.song.tempo },
-                set: { setTempo($0.rounded()) }
-            ), in: 40...240)
+                set: { v in
+                    session.dragTempo(v.rounded())
+                    tempoText = "\(Int(session.song.tempo.rounded()))"
+                }
+            ), in: 40...240, onEditingChanged: { editing in
+                if editing { session.beginTempoDrag() } else { session.endTempoDrag() }
+            })
         }
     }
 
@@ -80,11 +85,8 @@ struct TempoSheet: View {
     }
 
     private func setTempo(_ value: Double) {
-        let t = min(240, max(40, value))
-        if t != value { ErrorCenter.post("Tempo is limited to 40 to 240 bpm.", warning: true) }
-        if session.isPlaying { session.stop() }
-        session.edit { $0.tempo = t }
-        tempoText = "\(Int(t.rounded()))"
+        session.setTempo(value)
+        tempoText = "\(Int(session.song.tempo.rounded()))"
     }
 }
 
@@ -120,14 +122,14 @@ struct SectionsSheet: View {
             HStack(spacing: 10) {
                 TextField("Letter", text: Binding(
                     get: { s.letter },
-                    set: { v in session.mutate { $0.renameSection(id: s.id, name: s.name, letter: String(v.prefix(2))) } }
+                    set: { v in session.renameSection(id: s.id, name: s.name, letter: String(v.prefix(2))) }
                 ))
                 .frame(width: 44)
                 .multilineTextAlignment(.center)
                 .textFieldStyle(.roundedBorder)
                 TextField("Name", text: Binding(
                     get: { s.name },
-                    set: { v in session.mutate { $0.renameSection(id: s.id, name: v) } }
+                    set: { v in session.renameSection(id: s.id, name: v) }
                 ))
                 .textFieldStyle(.roundedBorder)
             }
@@ -218,7 +220,7 @@ struct TrackSheet: View {
                 Form {
                     TextField("Name", text: Binding(
                         get: { t.name },
-                        set: { v in session.updateTrack(trackID, undo: false) { $0.name = v } }
+                        set: { v in session.updateTrack(trackID, coalesce: "name") { $0.name = v } }
                     ))
                     colorRow(t)
                     if t.kind == .instrument { instrumentRows(t) }
@@ -299,14 +301,14 @@ struct TrackSheet: View {
             Text("Volume").font(Theme.ui(16))
             Slider(value: Binding(
                 get: { t.volume },
-                set: { v in session.updateTrack(trackID, undo: false) { $0.volume = v } }
+                set: { v in session.updateTrack(trackID, coalesce: "volume") { $0.volume = v } }
             ), in: 0...1.2)
         }
         HStack {
             Text("Pan").font(Theme.ui(16))
             Slider(value: Binding(
                 get: { t.pan },
-                set: { v in session.updateTrack(trackID, undo: false) { $0.pan = v } }
+                set: { v in session.updateTrack(trackID, coalesce: "pan") { $0.pan = v } }
             ), in: -1...1)
         }
     }
@@ -321,7 +323,7 @@ struct TrackSheet: View {
             Text("Reverb").font(Theme.ui(16))
             Slider(value: Binding(
                 get: { t.reverbAmount },
-                set: { v in session.updateTrack(trackID, undo: false) { $0.reverbAmount = v } }
+                set: { v in session.updateTrack(trackID, coalesce: "reverb") { $0.reverbAmount = v } }
             ), in: 0...1)
         }
     }

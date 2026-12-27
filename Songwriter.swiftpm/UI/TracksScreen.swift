@@ -14,10 +14,11 @@ struct TracksScreen: View {
     @Environment(\.horizontalSizeClass) var hSize
     @State var request: ScrollRequest?
     @State var pinchBase: CGFloat?
+    @State var pinchAnchorBeat: Double?
     @State var tracker = ScrollTracker()
     private let followTimer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
 
-    var leftWidth: CGFloat { hSize == .compact ? 128 : 230 }
+    var leftWidth: CGFloat { hSize == .compact ? 176 : 230 }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,20 +43,25 @@ struct TracksScreen: View {
     }
 
     private var timeline: some View {
-        Scroll2D(
-            contentSize: CGSize(width: contentWidth, height: contentHeight),
-            leftWidth: leftWidth,
+        let sid = ObjectIdentifier(session)
+        let width = contentWidth
+        let height = contentHeight
+        let left = leftWidth
+        return Scroll2D(
+            contentSize: CGSize(width: width, height: height),
+            leftWidth: left,
             topHeight: TimelineMetrics.rulerHeight,
             request: request,
             tracker: tracker,
-            onPinch: { scale, ended in
-                if ended { pinchBase = nil; return }
-                if pinchBase == nil { pinchBase = session.pxPerBar }
-                session.setZoom(pxPerBar: (pinchBase ?? session.pxPerBar) * scale)
-            },
-            content: { lanes },
-            left: { headers },
-            top: { RulerView(session: session, width: contentWidth) },
+            onPinch: { pinch in handlePinch(pinch) },
+            // Every hosted part observes the session itself, so it is rebuilt only when its size changes.
+            keys: Scroll2DKeys(content: [AnyHashable(sid), AnyHashable(width), AnyHashable(height)],
+                               left: [AnyHashable(sid), AnyHashable(left)],
+                               top: [AnyHashable(sid), AnyHashable(width)],
+                               corner: AnyHashable(sid)),
+            content: { TimelineLanes(session: session, width: width, height: height) },
+            left: { TrackHeaders(session: session) },
+            top: { RulerView(session: session, width: width) },
             corner: { RulerCorner(session: session) }
         )
         .onAppear {
@@ -71,36 +77,22 @@ struct TracksScreen: View {
         }
     }
 
-    private var lanes: some View {
-        ZStack(alignment: .topLeading) {
-            VStack(spacing: 0) {
-                ForEach(session.song.tracks) { track in
-                    LaneView(session: session, track: track, width: contentWidth)
-                }
-                Color.clear.frame(height: 72)
-            }
-            PlayheadLine(session: session, height: contentHeight)
+    /// Pinch zoom around the pinch centre: the beat under the fingers stays under the fingers.
+    private func handlePinch(_ pinch: PinchInfo) {
+        if pinch.ended {
+            pinchBase = nil
+            pinchAnchorBeat = nil
+            return
         }
-        .frame(width: contentWidth, height: contentHeight, alignment: .topLeading)
-    }
-
-    private var headers: some View {
-        VStack(spacing: 0) {
-            ForEach(session.song.tracks) { track in
-                TrackHeaderView(session: session, track: track)
-            }
-            Button(action: { session.sheet = .addTrack }) {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus")
-                    Text("New track").font(Theme.uiMedium(15))
-                }
-                .foregroundColor(Theme.ink2)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .padding(.leading, 16)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(height: 72, alignment: .top)
+        if pinchBase == nil {
+            pinchBase = session.pxPerBar
+            let ppb = max(session.pxPerBeat, 0.0001)
+            pinchAnchorBeat = Double(pinch.contentPoint.x / ppb)
+        }
+        session.setZoom(pxPerBar: (pinchBase ?? session.pxPerBar) * pinch.scale)
+        if let beat = pinchAnchorBeat {
+            let x = CGFloat(beat) * session.pxPerBeat - pinch.viewportPoint.x
+            request = ScrollRequest(token: (request?.token ?? 0) + 1, x: max(0, x), y: nil, animated: false)
         }
     }
 
@@ -131,6 +123,31 @@ struct TracksScreen: View {
         let scrollX = max(0, -tracker.offset.x)
         if x < scrollX || x > scrollX + visible {
             scroll(toPlayheadX: x, visible: visible)
+        }
+    }
+}
+
+/// The fixed column of track headers; observes the session itself (hosted on its own).
+struct TrackHeaders: View {
+    @ObservedObject var session: ProjectSession
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(session.song.tracks) { track in
+                TrackHeaderView(session: session, track: track)
+            }
+            Button(action: { session.sheet = .addTrack }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus")
+                    Text("New track").font(Theme.uiMedium(15))
+                }
+                .foregroundColor(Theme.ink2)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(.leading, 16)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(height: 72, alignment: .top)
         }
     }
 }
