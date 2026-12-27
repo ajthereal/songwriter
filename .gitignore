@@ -6,3 +6,4 @@ DerivedData/
 .swiftpm/xcode/
 CoreTests/Sources/Core/
 *.orig
+native/*.xcodeproj/

@@ -46,6 +46,23 @@ else
   BUILD_RC=0
 fi
 
+# ---------- Native app target (same sources, Xcode project via XcodeGen) ----------
+NATIVE_LOG="$OUT/native.log"; : > "$NATIVE_LOG"
+NATIVE_RC=0
+if [ -f "$ROOT/native/project.yml" ]; then
+  {
+    command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+    cd "$ROOT/native" && xcodegen generate --spec project.yml && \
+    xcodebuild -project SongwriterNative.xcodeproj -scheme Songwriter \
+      -destination 'generic/platform=iOS Simulator' \
+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+  } > "$NATIVE_LOG" 2>&1
+  NATIVE_RC=$?
+  tail -5 "$NATIVE_LOG"
+  echo "== native build exit code: $NATIVE_RC" | tee -a "$NATIVE_LOG"
+  cd "$ROOT"
+fi
+
 # ---------- Tests ----------
 if [ -d "$ROOT/CoreTests" ] && [ -d "$ROOT/Songwriter.swiftpm" ]; then
   cd "$ROOT/CoreTests"
@@ -69,15 +86,17 @@ fi
 # ---------- Status ----------
 {
   grep -E "error:" "$BUILD_LOG" | sed -E 's#^/Users/runner/work/[^/]+/[^/]+/##' | awk '!s[$0]++' | head -150 | sed 's/^/BUILD /'
+  grep -E "error:" "$NATIVE_LOG" | sed -E 's#^/Users/runner/work/[^/]+/[^/]+/##' | awk '!s[$0]++' | head -50 | sed 's/^/NATIVE /'
   grep -E "error:|XCTAssert.*failed|Fatal error|failed \(" "$TEST_LOG" | sed -E 's#^/Users/runner/work/[^/]+/[^/]+/##' | awk '!s[$0]++' | head -100 | sed 's/^/TEST /'
 } > "$OUT/errors.txt"
 
 B=PASS; [ "$BUILD_RC" -ne 0 ] && B=FAIL
 T=PASS; [ "$TEST_RC" -ne 0 ] && T=FAIL
-V=PASS; { [ "$B" = FAIL ] || [ "$T" = FAIL ]; } && V=FAIL
+N=PASS; [ "$NATIVE_RC" -ne 0 ] && N=FAIL
+V=PASS; { [ "$B" = FAIL ] || [ "$T" = FAIL ] || [ "$N" = FAIL ]; } && V=FAIL
 {
   echo "$V"
-  echo "build=$B tests=$T branch=${GITHUB_REF_NAME:-?}"
+  echo "build=$B native=$N tests=$T branch=${GITHUB_REF_NAME:-?}"
   head -25 "$OUT/errors.txt"
 } > "$OUT/STATUS"
 cat "$OUT/STATUS"
@@ -96,8 +115,8 @@ for attempt in 1 2 3 4 5 6 7 8; do
   git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
   rm -rf "$SHA" latest
   mkdir -p "$SHA" latest
-  cp "$OUT/build.log" "$OUT/test.log" "$OUT/STATUS" "$OUT/errors.txt" "$SHA/"
-  cp "$OUT/build.log" "$OUT/test.log" "$OUT/STATUS" "$OUT/errors.txt" latest/
+  cp "$OUT/build.log" "$OUT/test.log" "$OUT/native.log" "$OUT/STATUS" "$OUT/errors.txt" "$SHA/"
+  cp "$OUT/build.log" "$OUT/test.log" "$OUT/native.log" "$OUT/STATUS" "$OUT/errors.txt" latest/
   echo "$SHA" > latest/SHA
   git add -A
   git commit --quiet -m "ci: $SHA $V" || true

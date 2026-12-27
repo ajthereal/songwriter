@@ -33,7 +33,8 @@ let package = Package(
                 .portraitUpsideDown(.when(deviceFamilies: [.pad]))
             ],
             capabilities: [
-                .microphone(purposeString: "Songwriter records your voice and instruments onto audio tracks.")
+                .microphone(purposeString: "Songwriter records your voice and instruments onto audio tracks."),
+                .bluetoothAlways(purposeString: "Songwriter connects to Bluetooth MIDI keyboards so you can play its instruments.")
             ],
             appCategory: .music
         )
