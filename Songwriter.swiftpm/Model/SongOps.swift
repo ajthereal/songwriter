@@ -360,6 +360,8 @@ extension Song {
         for ti in tracks.indices {
             for ri in tracks[ti].regions.indices where tracks[ti].regions[ri].kind == .audio {
                 tracks[ti].regions[ri].lengthBeats *= f
+                // Comp parts are in beats too: they keep their real-time position in the recording.
+                tracks[ti].regions[ri].scaleComp(by: f)
             }
         }
     }
@@ -421,6 +423,11 @@ extension Song {
             right.pedal = rightPedal
         } else {
             right.audioOffset = r.audioOffset + local * secondsPerBeat
+            // Each half keeps its part of the comp, re-based to its own start.
+            left.comp = r.compSlice(from: 0, to: local)
+            left.normalizeComp()
+            right.comp = r.compSlice(from: local, to: r.lengthBeats)
+            right.normalizeComp()
         }
         tracks[ti].regions[ri] = left
         tracks[ti].regions.insert(right, at: ri + 1)
@@ -474,6 +481,8 @@ extension Song {
             if hasLeft {
                 var left = r
                 left.lengthBeats = a - r.startBeat
+                left.comp = r.compSlice(from: 0, to: a - r.startBeat)
+                left.normalizeComp()
                 out.append(left)
             }
             if r.endBeat > b + eps {
@@ -481,6 +490,8 @@ extension Song {
                 right.startBeat = b
                 right.lengthBeats = r.endBeat - b
                 right.audioOffset = r.audioOffset + (b - r.startBeat) * spb
+                right.comp = r.compSlice(from: b - r.startBeat, to: r.lengthBeats)
+                right.normalizeComp()
                 out.append(right)
             }
         }
@@ -566,8 +577,14 @@ extension Region {
             }
             audioOffset += d * secondsPerBeat
         }
+        // The comp keeps its place in the recording: parts move by -d and are clipped to the new length.
+        let slicedComp: [CompSegment]? = hasComp ? compSlice(from: d, to: lengthBeats) : nil
         startBeat += d
         lengthBeats -= d
+        if let c = slicedComp {
+            comp = c
+            normalizeComp()
+        }
         if kind == .midi {
             var out: [Note] = []
             for n in notes {
@@ -599,7 +616,9 @@ extension Region {
         if kind == .midi && len < lengthBeats {
             self = Song.clipped(self, toLength: len)
         } else {
+            if hasComp && len < lengthBeats { comp = compSlice(from: 0, to: len) }
             lengthBeats = len
+            normalizeComp()
         }
     }
 }

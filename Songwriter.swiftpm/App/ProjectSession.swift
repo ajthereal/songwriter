@@ -140,6 +140,12 @@ final class ProjectSession: ObservableObject, Identifiable {
     @Published var showKeyboard = false
     @Published var showChordPad = true
     @Published var recordStartBeat: Double = 0
+    /// The take (or comp) being heard on its own from the Takes editor, while it plays.
+    @Published var auditioning: Audition?
+    /// Regions whose comp is being rendered into a new take.
+    @Published var flatteningRegions = Set<UUID>()
+    /// Where the playhead goes back to when an audition ends.
+    private var auditionReturnBeat: Double = 0
 
     private var undoStack = UndoStack<Song>(limit: 100)
     /// The song as it was when the open gesture began (nil when no gesture is open).
@@ -395,7 +401,7 @@ final class ProjectSession: ObservableObject, Identifiable {
         loopUpdateItem?.cancel()
         if closing { return }
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, self.isPlaying, !self.isRecording else { return }
+            guard let self = self, self.isPlaying, !self.isRecording, self.auditioning == nil else { return }
             self.engine.setLoop(self.cycleOn ? self.song.cycleBeatRange : nil)
         }
         loopUpdateItem = item
@@ -693,6 +699,7 @@ final class ProjectSession: ObservableObject, Identifiable {
         req.generation = transportGen
         recordStartBeat = from
         followPaused = false
+        auditioning = nil
         isPlaying = true
         engine.play(req)
     }
@@ -709,9 +716,12 @@ final class ProjectSession: ObservableObject, Identifiable {
         playingBar = 0
         if wasRecording {
             stoppedBeat = max(0, recordStartBeat)
+        } else if auditioning != nil {
+            stoppedBeat = auditionReturnBeat
         } else if let b = beat {
             stoppedBeat = max(0, b)
         }
+        auditioning = nil
         engine.stop()
     }
 
@@ -737,6 +747,8 @@ final class ProjectSession: ObservableObject, Identifiable {
                                   latencySeconds: 0)
             transportGen += 1
             req.generation = transportGen
+            // Moving the playhead during an audition goes back to normal playback from there.
+            auditioning = nil
             engine.play(req)
         } else {
             stoppedBeat = b
@@ -790,6 +802,7 @@ final class ProjectSession: ObservableObject, Identifiable {
         req.recordTrackID = t.id
         recordStartBeat = from
         followPaused = false
+        auditioning = nil
         isPlaying = true
         isRecording = true
         engine.play(req)
@@ -801,7 +814,12 @@ final class ProjectSession: ObservableObject, Identifiable {
             isPlaying = false
             isRecording = false
             playingBar = 0
-            stoppedBeat = r.hasRecording ? max(0, r.startBeat) : max(0, r.endBeat)
+            if auditioning != nil {
+                stoppedBeat = auditionReturnBeat
+                auditioning = nil
+            } else {
+                stoppedBeat = r.hasRecording ? max(0, r.startBeat) : max(0, r.endBeat)
+            }
         }
         // A take is always committed, even when the result is stale.
         if r.hasRecording { commitRecording(r) }
@@ -930,6 +948,93 @@ final class ProjectSession: ObservableObject, Identifiable {
         selectedTrackID = track.id
         selectedRegionID = region.id
         editorOpen = true
+    }
+
+    // MARK: - Takes and comping
+
+    /// Plays one take (`takeID`) or the comp (nil) of an audio region with its track soloed, from one bar before
+    /// the region to its end. The song is not changed. Pressing it again for the same take stops it.
+    func toggleAudition(trackID: UUID, regionID: UUID, takeID: UUID?) {
+        let wanted = Audition(trackID: trackID, regionID: regionID, takeID: takeID)
+        if auditioning == wanted && isPlaying {
+            stop()
+            return
+        }
+        if isRecording {
+            ErrorCenter.post("Stop recording before listening to takes.", warning: true)
+            return
+        }
+        if closing { return }
+        guard let range = song.auditionRange(trackID: trackID, regionID: regionID) else {
+            ErrorCenter.post("This region has no takes to play.", warning: true)
+            return
+        }
+        // stop() leaves the playhead where normal playback was, or where it was before an earlier audition.
+        if isPlaying { stop() }
+        auditionReturnBeat = stoppedBeat
+        var req = PlayRequest(fromBeat: range.from, cycle: nil, countInBeats: 0, clickEnabled: false,
+                              clickVolume: Float(settings.metronomeVolume), recordAudioTrack: nil, recordMIDI: false,
+                              latencySeconds: 0)
+        req.audition = wanted
+        req.stopAtBeat = range.to
+        transportGen += 1
+        req.generation = transportGen
+        recordStartBeat = range.from
+        followPaused = false
+        auditioning = wanted
+        isPlaying = true
+        engine.play(req)
+    }
+
+    /// Renders the region's comp into one new take file (off the main thread), then makes that take the only one
+    /// that plays. The old takes are kept, and the change is one undo step.
+    func flattenComp(trackID: UUID, regionID: UUID) {
+        guard let region = song.region(trackID: trackID, regionID: regionID), region.kind == .audio else { return }
+        guard region.hasComp else {
+            ErrorCenter.post("There is no comp to flatten: one take already plays throughout.", warning: true)
+            return
+        }
+        if isRecording {
+            ErrorCenter.post("Stop recording before flattening the comp.", warning: true)
+            return
+        }
+        if closing || flatteningRegions.contains(regionID) { return }
+        let spb = song.secondsPerBeat
+        let plan = region.flattenPlan(secondsPerBeat: spb)
+        let total = region.lengthBeats * spb
+        let dir = audioDir
+        let name = "comp-\(UUID().uuidString.prefix(8)).caf"
+        flatteningRegions.insert(regionID)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let outcome = Result<Double, Error>(catching: {
+                try CompFlattener.render(plan: plan, totalSeconds: total, dir: dir, outputName: name)
+            })
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.flatteningRegions.remove(regionID)
+                let seconds: Double
+                switch outcome {
+                case .success(let s):
+                    seconds = s
+                case .failure(let e):
+                    ErrorCenter.report(e, while: "flatten the comp")
+                    return
+                }
+                if self.closing { return }
+                // The comp must still be the one that was rendered (a file left unused is cleaned up later).
+                guard let now = self.song.region(trackID: trackID, regionID: regionID),
+                      now.comp == region.comp, now.takes == region.takes,
+                      abs(now.lengthBeats - region.lengthBeats) < 1e-9,
+                      abs(now.audioOffset - region.audioOffset) < 1e-9,
+                      abs(self.song.secondsPerBeat - spb) < 1e-12 else {
+                    ErrorCenter.post("The takes changed while the comp was being flattened, so nothing was replaced. Try again.", warning: true)
+                    return
+                }
+                let take = now.flattenedTake(fileName: name, fileSeconds: seconds)
+                self.updateRegion(trackID: trackID, regionID: regionID) { $0.applyFlattened(take) }
+                ErrorCenter.post("The comp is now one take, \(take.name). The other takes are kept.", warning: true)
+            }
+        }
     }
 
     // MARK: - Chords

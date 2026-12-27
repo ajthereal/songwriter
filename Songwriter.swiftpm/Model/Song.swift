@@ -65,15 +65,18 @@ struct Region: Codable, Equatable, Identifiable {
     var pedal: [PedalEvent]
     var takes: [Take]
     var activeTake: Int
-    /// Extra seconds skipped in the active take (set by trimming and splitting).
+    /// Extra seconds skipped in every take (set by trimming and splitting).
     var audioOffset: Double
+    /// Which take plays in which part of the region (see Comp.swift). Empty: the active take plays throughout.
+    var comp: [CompSegment]
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, startBeat, lengthBeats, notes, pedal, takes, activeTake, audioOffset
+        case id, name, kind, startBeat, lengthBeats, notes, pedal, takes, activeTake, audioOffset, comp
     }
 
     init(id: UUID = UUID(), name: String, kind: RegionKind, startBeat: Double, lengthBeats: Double,
-         notes: [Note] = [], pedal: [PedalEvent] = [], takes: [Take] = [], activeTake: Int = 0, audioOffset: Double = 0) {
+         notes: [Note] = [], pedal: [PedalEvent] = [], takes: [Take] = [], activeTake: Int = 0, audioOffset: Double = 0,
+         comp: [CompSegment] = []) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -84,6 +87,7 @@ struct Region: Codable, Equatable, Identifiable {
         self.takes = takes
         self.activeTake = activeTake
         self.audioOffset = audioOffset
+        self.comp = comp
     }
 
     var endBeat: Double { startBeat + lengthBeats }
@@ -450,6 +454,8 @@ extension Region {
         takes = try c.value(.takes, or: [Take]())
         activeTake = try c.value(.activeTake, or: 0)
         audioOffset = try c.value(.audioOffset, or: 0.0)
+        // A comp this version cannot read is dropped (the active take plays) rather than failing the whole song.
+        comp = c.lenientValue(.comp, or: [CompSegment]())
     }
 }
 

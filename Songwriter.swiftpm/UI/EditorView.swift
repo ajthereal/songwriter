@@ -2,6 +2,8 @@ import SwiftUI
 
 struct EditorView: View {
     @ObservedObject var session: ProjectSession
+    /// Height of the open editor (set with the drag bar above it).
+    var height: CGFloat = CGFloat(EditorSizing.defaultHeight)
 
     var body: some View {
         Group {
@@ -35,7 +37,7 @@ struct EditorView: View {
                         placeholder
                     }
                 }
-                .frame(height: 236)
+                .frame(height: height)
                 .background(Theme.panel)
                 .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
             }
@@ -642,75 +644,315 @@ struct RollKeys: View {
 
 // MARK: - Takes
 
+/// Colours that tell takes apart in the comp row: the track's own colour first, then the other track colours.
+enum TakeColors {
+    static func colors(for key: TrackColorKey) -> [Color] {
+        let order: [TrackColorKey] = [.drums, .piano, .bass, .ePiano, .vocal, .audio2]
+        return [Theme.palette(key).content] + order.filter { $0 != key }.map { Theme.palette($0).content }
+    }
+}
+
+/// The takes editor: a comp row on top (what plays) and one row per take, newest first.
+/// Swiping across a take's waveform makes that part of the region play from that take (quick swipe comping).
 struct TakesView: View {
     @ObservedObject var session: ProjectSession
     var trackID: UUID
     var regionID: UUID
     @ObservedObject var waves = WaveformStore.shared
 
+    /// The take the buttons act on (nil: the active take).
+    @State var selectedTakeID: UUID?
+    @State var confirmDelete: Take?
+    /// The region as it was when the swipe began, the take being swiped, and where the swipe began.
+    /// A drag whose start differs is a new swipe: SwiftUI drops onEnded when a gesture is interrupted.
+    @State var swipeOrigin: Region?
+    @State var swipeTake: UUID?
+    @State var swipeStart: CGPoint?
+    /// True while a swipe is active; reset by SwiftUI when the gesture ends or is interrupted.
+    @GestureState var swiping = false
+
+    static let labelWidth: CGFloat = 116
+    static let rowHeight: CGFloat = 52
+    static let compRowHeight: CGFloat = 56
+
     var body: some View {
-        if let region = session.song.region(trackID: trackID, regionID: regionID) {
-            VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Text(region.name).font(Theme.serifMediumItalic(16)).foregroundColor(Theme.ink).lineLimit(1)
-                    Text("Takes").font(Theme.serifItalic(13)).foregroundColor(Theme.ink2)
-                    Spacer()
-                    Text("Tap a take to use it. Split the region to use different takes in different parts.")
-                        .font(Theme.serifItalic(12))
-                        .foregroundColor(Theme.ink2)
-                        .lineLimit(1)
-                    IconButton(systemName: "chevron.down", label: "Collapse editor") { session.editorOpen = false }
+        if let region = session.song.region(trackID: trackID, regionID: regionID),
+           let track = session.song.tracks.first(where: { $0.id == trackID }) {
+            content(region: region, track: track)
+                .onChange(of: regionID) { _, _ in
+                    abandonSwipe()
+                    selectedTakeID = nil
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 44)
-                if region.takes.isEmpty {
-                    Spacer()
-                    Text("This region has no takes.").font(Theme.serifItalic(16)).foregroundColor(Theme.ink2)
-                    Spacer()
-                } else {
-                    ScrollView {
-                        VStack(spacing: 0) {
-                            ForEach(Array(region.takes.enumerated()), id: \.element.id) { index, take in
-                                takeRow(region: region, index: index, take: take)
-                                Rectangle().fill(Theme.line).frame(height: 1)
-                            }
-                        }
-                    }
+                .onChange(of: swiping) { _, active in
+                    if !active { abandonSwipe() }
                 }
-            }
+                .onDisappear { abandonSwipe() }
+                .alert("Delete this take?",
+                       isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
+                       presenting: confirmDelete) { take in
+                    Button("Delete \(take.name)", role: .destructive) { deleteTake(take.id) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { take in
+                    Text("\(take.name) is removed from this region. Any part of the comp that used it switches to another take. You can undo this.")
+                }
         } else {
             Color.clear
         }
     }
 
-    private func takeRow(region: Region, index: Int, take: Take) -> some View {
-        let active = region.activeTake == index
-        let palette = Theme.palette(session.song.tracks.first(where: { $0.id == trackID })?.colorKey ?? .vocal)
-        return HStack(spacing: 12) {
-            Image(systemName: active ? "largecircle.fill.circle" : "circle")
-                .font(.system(size: 20))
-                .foregroundColor(active ? Theme.red : Theme.ink2)
-                .frame(width: 44, height: 44)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(take.name).font(Theme.uiSemibold(15)).foregroundColor(Theme.ink)
-                Text(String(format: "%.1f s", take.duration)).font(Theme.serifItalic(12)).foregroundColor(Theme.ink2)
+    private func content(region: Region, track: Track) -> some View {
+        let palette = Theme.palette(track.colorKey)
+        let colors = TakeColors.colors(for: track.colorKey)
+        let selected = currentSelection(region)
+        let segs = region.segments()
+        return VStack(spacing: 0) {
+            header(region: region, track: track, selected: selected)
+            Text("Swipe across a take to use that part. Tap the speaker to hear one take alone.")
+                .font(Theme.serifItalic(12))
+                .foregroundColor(Theme.ink2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .frame(height: 22)
+            if region.takes.isEmpty {
+                Spacer()
+                Text("This region has no takes.").font(Theme.serifItalic(16)).foregroundColor(Theme.ink2)
+                Spacer()
+            } else {
+                compRow(region: region, segs: segs, palette: palette, colors: colors)
+                Rectangle().fill(Theme.line).frame(height: 1)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(Array(region.takes.enumerated().reversed()), id: \.element.id) { index, take in
+                            takeRow(region: region, index: index, take: take, segs: segs, palette: palette,
+                                    colors: colors, selected: selected)
+                            Rectangle().fill(Theme.line).frame(height: 1)
+                        }
+                    }
+                }
             }
-            .frame(width: 90, alignment: .leading)
-            TakeWave(peaks: peaks(take), offset: take.offset + region.audioOffset,
-                     seconds: region.lengthBeats * session.song.secondsPerBeat, color: palette.content)
-                .frame(height: 36)
-                .background(RoundedRectangle(cornerRadius: 4).fill(palette.body))
-            if region.takes.count > 1 {
-                IconButton(systemName: "trash", label: "Delete take") { deleteTake(index) }
+        }
+    }
+
+    // MARK: Header
+
+    private func header(region: Region, track: Track, selected: Take?) -> some View {
+        HStack(spacing: 8) {
+            Text(title(region: region, track: track))
+                .font(Theme.serifMediumItalic(16))
+                .foregroundColor(Theme.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 6)
+            ViewThatFits(in: .horizontal) {
+                actionButtons(region: region, selected: selected, showTitles: true)
+                actionButtons(region: region, selected: selected, showTitles: false)
             }
+            .layoutPriority(1)
+            IconButton(systemName: "chevron.down", label: "Collapse editor") { session.editorOpen = false }
         }
         .padding(.horizontal, 12)
-        .frame(height: 52)
-        .background(active ? Theme.armed : Color.clear)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            session.updateRegion(trackID: trackID, regionID: regionID) { $0.activeTake = index }
+        .frame(height: 44)
+    }
+
+    private func title(region: Region, track: Track) -> String {
+        let song = session.song
+        var parts = ["Takes", track.name]
+        if let si = song.sectionIndex(atBeat: region.startBeat + 1e-6) { parts.append(song.sections[si].name) }
+        let first = song.barIndex(atBeat: region.startBeat + 1e-6) + 1
+        let last = max(first, song.barIndex(atBeat: region.endBeat - 1e-6) + 1)
+        parts.append(first == last ? "bar \(first)" : "bars \(first)\u{2013}\(last)")
+        return parts.joined(separator: " \u{00B7} ")
+    }
+
+    private func actionButtons(region: Region, selected: Take?, showTitles: Bool) -> some View {
+        let flattening = session.flatteningRegions.contains(regionID)
+        let canUseWhole = selected != nil && (region.hasComp || selected?.id != region.activeTakeID)
+        return HStack(spacing: 6) {
+            TextActionButton(title: "Use whole take", systemName: "checkmark.circle",
+                             enabled: canUseWhole, showTitle: showTitles) {
+                if let t = selected { useWholeTake(t.id) }
+            }
+            TextActionButton(title: flattening ? "Flattening\u{2026}" : "Flatten comp to one take",
+                             systemName: "square.stack.3d.down.right",
+                             enabled: region.hasComp && !flattening && !session.isRecording, showTitle: showTitles) {
+                session.flattenComp(trackID: trackID, regionID: regionID)
+            }
+            TextActionButton(title: "Delete take", systemName: "trash",
+                             enabled: selected != nil && region.takes.count > 1, showTitle: showTitles) {
+                confirmDelete = selected
+            }
         }
+    }
+
+    // MARK: Rows
+
+    private func compRow(region: Region, segs: [CompSegment], palette: TrackPalette, colors: [Color]) -> some View {
+        let playing = session.auditioning == Audition(trackID: trackID, regionID: regionID, takeID: nil)
+        let subtitle = region.hasComp ? "\(segs.count) parts" : "\(region.activeTakeValue?.name ?? "No take") throughout"
+        let parts: [WavePart] = segs.compactMap { s in
+            guard let idx = region.takeIndex(id: s.takeID) else { return nil }
+            let t = region.takes[idx]
+            let color = colors[idx % colors.count]
+            return WavePart(start: s.start, end: s.end, base: t.offset + region.audioOffset, peaks: peaks(t),
+                            color: color, label: region.hasComp ? t.name : nil, fill: color.opacity(0.12))
+        }
+        let description = segs.compactMap { s -> String? in
+            guard let idx = region.takeIndex(id: s.takeID) else { return nil }
+            return region.takes[idx].name
+        }.joined(separator: ", then ")
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Comp").font(Theme.uiSemibold(15)).foregroundColor(Theme.ink)
+                Text(subtitle).font(Theme.serifItalic(12)).foregroundColor(Theme.ink2).lineLimit(1)
+            }
+            .frame(width: TakesView.labelWidth, alignment: .leading)
+            IconButton(systemName: playing ? "stop.fill" : "play.fill",
+                       label: playing ? "Stop" : "Hear the comp",
+                       enabled: !session.isRecording,
+                       color: playing ? Theme.red : Theme.ink) {
+                session.toggleAudition(trackID: trackID, regionID: regionID, takeID: nil)
+            }
+            PartsWave(lengthBeats: region.lengthBeats, secondsPerBeat: session.song.secondsPerBeat, parts: parts)
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background(RoundedRectangle(cornerRadius: 4).fill(palette.body.opacity(0.5)))
+                .overlay(TakePlayhead(session: session, regionStart: region.startBeat, regionLength: region.lengthBeats))
+                .accessibilityElement()
+                .accessibilityLabel("Comp waveform")
+                .accessibilityValue(description)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: TakesView.compRowHeight)
+    }
+
+    private func takeRow(region: Region, index: Int, take: Take, segs: [CompSegment], palette: TrackPalette,
+                         colors: [Color], selected: Take?) -> some View {
+        let isSelected = selected?.id == take.id
+        let used = segs.contains { $0.takeID == take.id }
+        let playing = session.auditioning == Audition(trackID: trackID, regionID: regionID, takeID: take.id)
+        let takePeaks = peaks(take)
+        let base = take.offset + region.audioOffset
+        let parts: [WavePart] = segs.map { s in
+            let mine = s.takeID == take.id
+            return WavePart(start: s.start, end: s.end, base: base, peaks: takePeaks,
+                            color: mine ? palette.content : Theme.ink2.opacity(0.35),
+                            label: nil, fill: mine ? palette.body : nil)
+        }
+        var detail = String(format: "%.1f s", take.duration)
+        if used { detail += region.hasComp ? " \u{00B7} in comp" : " \u{00B7} playing" }
+        return HStack(spacing: 8) {
+            Button {
+                selectedTakeID = take.id
+            } label: {
+                HStack(spacing: 8) {
+                    Circle().fill(colors[index % colors.count]).frame(width: 10, height: 10)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(take.name).font(Theme.uiSemibold(15)).foregroundColor(Theme.ink).lineLimit(1)
+                        Text(detail).font(Theme.serifItalic(12)).foregroundColor(Theme.ink2).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(width: TakesView.labelWidth, height: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(take.name), \(detail)")
+            .accessibilityHint("Selects this take for Use whole take and Delete take.")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            IconButton(systemName: playing ? "stop.fill" : "speaker.wave.2",
+                       label: playing ? "Stop" : "Hear \(take.name) alone",
+                       enabled: !session.isRecording,
+                       color: playing ? Theme.red : Theme.ink) {
+                session.toggleAudition(trackID: trackID, regionID: regionID, takeID: take.id)
+            }
+            GeometryReader { geo in
+                PartsWave(lengthBeats: region.lengthBeats, secondsPerBeat: session.song.secondsPerBeat, parts: parts)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(Theme.grid.opacity(0.7)))
+                    .overlay(TakePlayhead(session: session, regionStart: region.startBeat, regionLength: region.lengthBeats))
+                    .contentShape(Rectangle())
+                    .gesture(swipeGesture(take: take, width: geo.size.width))
+            }
+            .frame(height: 40)
+            .accessibilityElement()
+            .accessibilityLabel("\(take.name) waveform")
+            .accessibilityHint("Swipe across it to use that part of \(take.name).")
+            .accessibilityAction(named: "Use whole take") { useWholeTake(take.id) }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: TakesView.rowHeight)
+        .background(isSelected ? Theme.armed : Color.clear)
+    }
+
+    // MARK: Swipe comping
+
+    private func swipeGesture(take: Take, width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .local)
+            .updating($swiping) { _, state, _ in state = true }
+            .onChanged { value in
+                if swipeOrigin == nil || swipeStart != value.startLocation || swipeTake != take.id {
+                    // A mostly vertical drag is not a swipe.
+                    if abs(value.translation.height) > abs(value.translation.width) { return }
+                    guard let region = session.song.region(trackID: trackID, regionID: regionID) else { return }
+                    beginSwipe(region: region, take: take.id, at: value.startLocation)
+                }
+                guard let o = swipeOrigin, let tid = swipeTake, width > 0, o.lengthBeats > 0 else { return }
+                let len = o.lengthBeats
+                let a = Double(min(value.startLocation.x, value.location.x) / width) * len
+                let b = Double(max(value.startLocation.x, value.location.x) / width) * len
+                guard let range = snappedRange(a, b, region: o) else { return }
+                session.updateRegion(trackID: trackID, regionID: regionID, undo: false) { r in
+                    r = o
+                    r.assign(range: range, to: tid)
+                }
+            }
+            .onEnded { _ in endSwipe() }
+    }
+
+    /// The swiped range in beats from the region start, widened to the snap grid lines around it (the song's grid).
+    private func snappedRange(_ a: Double, _ b: Double, region: Region) -> ClosedRange<Double>? {
+        let len = region.lengthBeats
+        let lo0 = min(max(0, a), len)
+        let hi0 = min(max(0, b), len)
+        let grid = session.snap.grid(beatsPerBar: session.song.beatsPerBar)
+        let lo = max(0, Snap.down(region.startBeat + lo0, grid: grid) - region.startBeat)
+        let hi = min(len, Snap.up(region.startBeat + hi0, grid: grid) - region.startBeat)
+        guard hi - lo > 1e-6 else { return nil }
+        return lo...hi
+    }
+
+    private func beginSwipe(region: Region, take: UUID, at start: CGPoint) {
+        swipeOrigin = region
+        swipeTake = take
+        swipeStart = start
+        selectedTakeID = take
+        session.beginGesture()
+    }
+
+    private func endSwipe() {
+        guard swipeOrigin != nil else { return }
+        swipeOrigin = nil
+        swipeTake = nil
+        swipeStart = nil
+        session.endGesture()
+    }
+
+    /// A swipe ended without onEnded (interrupted): undo what it changed and record nothing.
+    private func abandonSwipe() {
+        guard swipeOrigin != nil else { return }
+        swipeOrigin = nil
+        swipeTake = nil
+        swipeStart = nil
+        session.cancelGesture()
+    }
+
+    // MARK: Actions
+
+    private func currentSelection(_ region: Region) -> Take? {
+        if let id = selectedTakeID, let t = region.takes.first(where: { $0.id == id }) { return t }
+        return region.activeTakeValue
     }
 
     private func peaks(_ take: Take) -> [Float]? {
@@ -718,48 +960,115 @@ struct TakesView: View {
         return waves.peaks(dir: session.audioDir, fileName: take.fileName)
     }
 
-    private func deleteTake(_ index: Int) {
-        session.updateRegion(trackID: trackID, regionID: regionID) { r in
-            guard r.takes.indices.contains(index), r.takes.count > 1 else { return }
-            r.takes.remove(at: index)
-            if r.activeTake >= r.takes.count { r.activeTake = r.takes.count - 1 }
-            else if r.activeTake > index { r.activeTake -= 1 }
+    private func useWholeTake(_ id: UUID) {
+        session.updateRegion(trackID: trackID, regionID: regionID) { $0.useWholeTake(id) }
+    }
+
+    private func deleteTake(_ id: UUID) {
+        if session.auditioning?.regionID == regionID && session.auditioning?.takeID == id { session.stop() }
+        session.updateRegion(trackID: trackID, regionID: regionID) { _ = $0.deleteTake(id: id) }
+        if selectedTakeID == id { selectedTakeID = nil }
+    }
+}
+
+/// One stretch of a waveform drawn by `PartsWave`.
+struct WavePart {
+    /// Beats from the region start.
+    var start: Double
+    var end: Double
+    /// Seconds into the take's file at the region start.
+    var base: Double
+    var peaks: [Float]?
+    var color: Color
+    var label: String?
+    var fill: Color?
+}
+
+/// A region-wide waveform made of parts, each drawn from its own take's peaks in its own colour.
+struct PartsWave: View {
+    var lengthBeats: Double
+    var secondsPerBeat: Double
+    var parts: [WavePart]
+
+    var body: some View {
+        let parts = self.parts
+        let lengthBeats = self.lengthBeats
+        let spb = self.secondsPerBeat
+        return Canvas { ctx, size in
+            guard lengthBeats > 0, size.width > 0 else { return }
+            let bucket = WaveformStore.bucketSeconds
+            let midY = size.height / 2
+            let pxPerBeat = size.width / CGFloat(lengthBeats)
+            for (pi, part) in parts.enumerated() {
+                let x0 = CGFloat(part.start) * pxPerBeat
+                let x1 = min(size.width, CGFloat(part.end) * pxPerBeat)
+                if x1 <= x0 { continue }
+                if let fill = part.fill {
+                    ctx.fill(Path(CGRect(x: x0, y: 0, width: x1 - x0, height: size.height)), with: .color(fill))
+                }
+                if pi > 0 {
+                    var edge = Path()
+                    edge.move(to: CGPoint(x: x0, y: 0))
+                    edge.addLine(to: CGPoint(x: x0, y: size.height))
+                    ctx.stroke(edge, with: .color(Theme.ink2.opacity(0.5)), lineWidth: 1)
+                }
+                if let peaks = part.peaks, !peaks.isEmpty {
+                    var path = Path()
+                    var x = x0
+                    while x < x1 {
+                        let t0 = part.base + Double(x / pxPerBeat) * spb
+                        let t1 = part.base + Double(min(x + 2, x1) / pxPerBeat) * spb
+                        if t1 > 0 {
+                            let i0 = max(0, Int(t0 / bucket))
+                            let i1 = min(peaks.count - 1, max(i0, Int(t1 / bucket)))
+                            if i0 < peaks.count {
+                                var m: Float = 0
+                                var k = i0
+                                while k <= i1 {
+                                    m = max(m, peaks[k])
+                                    k += 1
+                                }
+                                let amp = CGFloat(min(1, m)) * (size.height / 2 - 2)
+                                path.move(to: CGPoint(x: x + 0.5, y: midY - max(0.5, amp)))
+                                path.addLine(to: CGPoint(x: x + 0.5, y: midY + max(0.5, amp)))
+                            }
+                        }
+                        x += 2
+                    }
+                    ctx.stroke(path, with: .color(part.color), lineWidth: 1.2)
+                } else {
+                    var mid = Path()
+                    mid.move(to: CGPoint(x: x0, y: midY))
+                    mid.addLine(to: CGPoint(x: x1, y: midY))
+                    ctx.stroke(mid, with: .color(part.color.opacity(0.5)), lineWidth: 1)
+                }
+                if let label = part.label, x1 - x0 > 44 {
+                    ctx.draw(Text(label).font(Theme.condensedBold(11)).foregroundColor(part.color),
+                             at: CGPoint(x: x0 + 4, y: 8), anchor: .leading)
+                }
+            }
         }
     }
 }
 
-struct TakeWave: View {
-    var peaks: [Float]?
-    var offset: Double
-    var seconds: Double
-    var color: Color
+/// The playhead over a take's waveform while playing (the waveform spans the region).
+struct TakePlayhead: View {
+    @ObservedObject var session: ProjectSession
+    var regionStart: Double
+    var regionLength: Double
 
     var body: some View {
-        Canvas { ctx, size in
-            guard let peaks = peaks, !peaks.isEmpty, seconds > 0 else { return }
-            let bucket = WaveformStore.bucketSeconds
-            let midY = size.height / 2
-            var path = Path()
-            var x: CGFloat = 0
-            while x < size.width {
-                let t0 = offset + Double(x / size.width) * seconds
-                let t1 = offset + Double((x + 2) / size.width) * seconds
-                let i0 = max(0, Int(t0 / bucket))
-                let i1 = min(peaks.count - 1, max(i0, Int(t1 / bucket)))
-                if i0 < peaks.count {
-                    var m: Float = 0
-                    var i = i0
-                    while i <= i1 {
-                        m = max(m, peaks[i])
-                        i += 1
-                    }
-                    let amp = CGFloat(min(1, m)) * (size.height / 2 - 2)
-                    path.move(to: CGPoint(x: x, y: midY - max(0.5, amp)))
-                    path.addLine(to: CGPoint(x: x, y: midY + max(0.5, amp)))
+        GeometryReader { geo in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !session.isPlaying)) { _ in
+                let rel = session.displayBeat() - regionStart
+                if session.isPlaying && regionLength > 0 && rel >= 0 && rel <= regionLength {
+                    Rectangle()
+                        .fill(Theme.red)
+                        .frame(width: 1.5, height: geo.size.height)
+                        .offset(x: CGFloat(rel / regionLength) * geo.size.width - 0.75)
                 }
-                x += 2
             }
-            ctx.stroke(path, with: .color(color), lineWidth: 1.2)
         }
+        .allowsHitTesting(false)
     }
 }

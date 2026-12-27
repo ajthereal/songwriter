@@ -63,6 +63,10 @@ struct PlayRequest {
     var generation: Int = 0
     /// The track a recording goes to (audio or instrument). Echoed in the StopResult.
     var recordTrackID: UUID? = nil
+    /// Plays one take (or the comp) of one region with its track soloed, without changing the song.
+    var audition: Audition? = nil
+    /// Stops by itself at this beat (used by auditions, which never loop or record).
+    var stopAtBeat: Double? = nil
 }
 
 struct StopResult {
@@ -158,7 +162,12 @@ final class AudioEngine {
     }
 
     // Queue confined state.
+    /// What plays: the song from the session, or a copy of it with the audition's solo and take applied.
     private var song = Song()
+    /// The song exactly as the session sent it.
+    private var baseSong = Song()
+    /// The audition that is playing, if any (set by a play request, cleared when the transport stops).
+    private var currentAudition: Audition?
     private var graphBuilt = false
     private var lastStructure: [StructureItem] = []
     private var lastAudioSignature: String = ""
@@ -435,12 +444,28 @@ final class AudioEngine {
             parts.append("\(t.id)|\(AudioGraph.isAudible(t, in: s))")
             for r in t.regions {
                 parts.append("\(r.id)|\(r.startBeat)|\(r.lengthBeats)|\(r.audioOffset)|\(r.activeTake)|\(r.takes.map { $0.id.uuidString + String($0.offset) }.joined())")
+                if !r.comp.isEmpty {
+                    parts.append(r.comp.map { "\($0.start)-\($0.end)-\($0.takeID.uuidString)" }.joined(separator: ","))
+                }
             }
         }
         return parts.joined(separator: ";")
     }
 
     private func applySong(_ new: Song) {
+        baseSong = new
+        applyEffectiveSong()
+    }
+
+    /// Starts or ends an audition: the song that plays is re-derived from the session's song.
+    private func setAudition(_ a: Audition?) {
+        guard a != currentAudition else { return }
+        currentAudition = a
+        applyEffectiveSong()
+    }
+
+    private func applyEffectiveSong() {
+        let new = currentAudition.map { baseSong.auditionCopy($0) } ?? baseSong
         song = new
         if shutDown { return }
         let structureNow = structure(of: new)
@@ -459,7 +484,8 @@ final class AudioEngine {
             refreshSchedTracks()
         }
         rebuildEvents()
-        let sig = audioSignature(of: new)
+        // `song`, not `new`: stopping above ends an audition, which switches back to the session's song.
+        let sig = audioSignature(of: song)
         if sig != lastAudioSignature {
             lastAudioSignature = sig
             // While recording the transport is never restarted (that would end the take);
@@ -646,6 +672,8 @@ final class AudioEngine {
             DispatchQueue.main.async { self.onStopped?(self.emptyResult(req)) }
             return
         }
+        // An audition never records; a request that records always plays the real mix.
+        setAudition(req.recordAudioTrack == nil && !req.recordMIDI ? req.audition : nil)
 
         var b0 = req.fromBeat
         var tl = Timeline()
@@ -760,6 +788,8 @@ final class AudioEngine {
         if !tl.looping && recordingAudioTrack == nil && !(request?.recordMIDI ?? false) {
             let xNow = tl.x(atHost: now)
             if xNow >= max(song.lengthBeats, tl.b0) + 1.0 {
+                stopTransport()
+            } else if let stopAt = request?.stopAtBeat, xNow >= stopAt {
                 stopTransport()
             }
         }
@@ -932,39 +962,43 @@ final class AudioEngine {
         for t in song.tracks where t.kind == .audio {
             guard AudioGraph.isAudible(t, in: song), let player = graph.player(for: t.id) else { continue }
             for r in t.regions where r.kind == .audio {
-                guard r.startBeat < b - 1e-9, r.endBeat > a + 1e-9, let take = r.activeTakeValue else { continue }
-                guard let file = openFile(take.fileName) else { continue }
-                let fmt = file.processingFormat
-                if fmt.channelCount != 1 || abs(fmt.sampleRate - graph.mono.sampleRate) > 0.5 {
-                    if reportedFiles.insert(take.fileName).inserted {
-                        ErrorCenter.post("The take \(take.fileName) has an unsupported audio format and was skipped.")
+                guard r.startBeat < b - 1e-9, r.endBeat > a + 1e-9 else { continue }
+                // Each part of the comp plays from its own take (one part covering the region when there is no comp).
+                for piece in r.playbackPieces() {
+                    let take = piece.take
+                    let s = max(a, r.startBeat + piece.start)
+                    let e = min(b, r.startBeat + piece.end)
+                    if e - s < 1e-6 { continue }
+                    guard let file = openFile(take.fileName) else { continue }
+                    let fmt = file.processingFormat
+                    if fmt.channelCount != 1 || abs(fmt.sampleRate - graph.mono.sampleRate) > 0.5 {
+                        if reportedFiles.insert(take.fileName).inserted {
+                            ErrorCenter.post("The take \(take.fileName) has an unsupported audio format and was skipped.")
+                        }
+                        continue
                     }
-                    continue
+                    let fileSeconds = r.fileSeconds(take: take, atRegionBeat: s - r.startBeat, secondsPerBeat: spb)
+                    var startFrame = AVAudioFramePosition((fileSeconds * fmt.sampleRate).rounded())
+                    var frames = AVAudioFramePosition(((e - s) * spb * fmt.sampleRate).rounded())
+                    var host = tl.host(atX: s + offsetX)
+                    if startFrame < 0 {
+                        // The take starts later than the region: delay the start.
+                        host += Double(-startFrame) / fmt.sampleRate
+                        frames += startFrame
+                        startFrame = 0
+                    }
+                    if host < now + 0.005 {
+                        let skip = AVAudioFramePosition((now + 0.005 - host) * fmt.sampleRate)
+                        startFrame += skip
+                        frames -= skip
+                        host = now + 0.005
+                    }
+                    if startFrame >= file.length { continue }
+                    frames = min(frames, file.length - startFrame)
+                    if frames <= 0 { continue }
+                    let when = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: host))
+                    player.scheduleSegment(file, startingFrame: startFrame, frameCount: AVAudioFrameCount(frames), at: when, completionHandler: nil)
                 }
-                let s = max(a, r.startBeat)
-                let e = min(b, r.endBeat)
-                if e - s < 1e-6 { continue }
-                let fileSeconds = take.offset + r.audioOffset + (s - r.startBeat) * spb
-                var startFrame = AVAudioFramePosition((fileSeconds * fmt.sampleRate).rounded())
-                var frames = AVAudioFramePosition(((e - s) * spb * fmt.sampleRate).rounded())
-                var host = tl.host(atX: s + offsetX)
-                if startFrame < 0 {
-                    // The take starts later than the region: delay the start.
-                    host += Double(-startFrame) / fmt.sampleRate
-                    frames += startFrame
-                    startFrame = 0
-                }
-                if host < now + 0.005 {
-                    let skip = AVAudioFramePosition((now + 0.005 - host) * fmt.sampleRate)
-                    startFrame += skip
-                    frames -= skip
-                    host = now + 0.005
-                }
-                if startFrame >= file.length { continue }
-                frames = min(frames, file.length - startFrame)
-                if frames <= 0 { continue }
-                let when = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: host))
-                player.scheduleSegment(file, startingFrame: startFrame, frameCount: AVAudioFrameCount(frames), at: when, completionHandler: nil)
             }
         }
     }
@@ -1004,6 +1038,8 @@ final class AudioEngine {
             shared.pedalEvents.removeAll()
             return r
         }
+        // An audition ends with its transport: the real mix (solo, mute, takes) comes back.
+        if touchNodes && currentAudition != nil { setAudition(nil) }
         if wasMIDI {
             recordedMIDI = true
             // Durations come from unrolled positions, so a note held across the cycle wrap keeps its length.

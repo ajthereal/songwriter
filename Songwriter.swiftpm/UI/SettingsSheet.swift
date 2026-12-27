@@ -1,10 +1,14 @@
 import SwiftUI
+import AVFoundation
+import Combine
 
 struct SettingsSheet: View {
     @ObservedObject var session: ProjectSession
     @EnvironmentObject var settings: AppSettings
     @Environment(\.dismiss) var dismiss
-    @State var measured = ""
+    @State var showMeasure = false
+    /// Changes when the audio route changes, so the latency row shows the value for the new setup.
+    @State var routeTick = 0
     /// Channels the current audio input offers (an interface may have several).
     @State var inputCount = AudioSessionManager.shared.inputChannelCount
 
@@ -59,6 +63,13 @@ struct SettingsSheet: View {
             .scrollContentBackground(.hidden)
         }
         .background(Theme.paper)
+        .sheet(isPresented: $showMeasure) {
+            MeasureLatencySheet(session: session).environmentObject(settings)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification).receive(on: RunLoop.main)) { _ in
+            routeTick += 1
+            inputCount = AudioSessionManager.shared.inputChannelCount
+        }
         .onAppear {
             inputCount = AudioSessionManager.shared.inputChannelCount
             // Keep the picker valid when an interface with fewer inputs is connected now.
@@ -68,51 +79,275 @@ struct SettingsSheet: View {
 
     private var latencyRows: some View {
         let sys = AudioSessionManager.shared
+        let _ = routeTick
+        let route = sys.routeSignature
+        let choice = sys.latencyChoice(overrideMs: settings.latencyOverrideMs)
+        let ms = choice.seconds * 1000
+        let saved = settings.routeLatency[route]
         return Group {
-            Toggle("Set the recording latency by hand", isOn: Binding(
-                get: { settings.latencyOverrideMs != nil },
-                set: { on in settings.latencyOverrideMs = on ? (sys.reportedLatency * 1000).rounded() : nil }
-            ))
-            if let ms = settings.latencyOverrideMs {
-                HStack {
-                    Text("Latency offset").font(Theme.ui(16))
-                    Spacer()
-                    Text("\(Int(ms)) ms").font(Theme.uiMedium(16)).monospacedDigit()
-                    Stepper("", onIncrement: { settings.latencyOverrideMs = min(500, ms + 1) },
-                            onDecrement: { settings.latencyOverrideMs = max(0, ms - 1) })
-                        .labelsHidden()
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("Latency: \(LatencyAnalysis.format(ms)) ms").font(Theme.uiMedium(16)).monospacedDigit()
+                Text(sourceLabel(choice.source, routeName: saved?.routeName ?? sys.routeDescription))
+                    .font(Theme.ui(15)).foregroundColor(Theme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Stepper("Adjust latency", onIncrement: { adjust(to: ms + 1) }, onDecrement: { adjust(to: ms - 1) })
+                    .labelsHidden()
+            }
+            HStack(spacing: 10) {
+                TextActionButton(title: "Measure latency", systemName: "waveform", prominent: true) { showMeasure = true }
+                if choice.source != .reported {
+                    TextActionButton(title: "Reset to iOS value") { settings.resetLatency(route: route) }
                 }
-                Slider(value: Binding(get: { ms }, set: { settings.latencyOverrideMs = $0.rounded() }), in: 0...500)
-            } else {
-                Text("Using the latency reported by the audio system: \(Int((sys.reportedLatency * 1000).rounded())) ms.")
-                    .font(Theme.ui(15))
             }
-            Button("Measure latency") { measure() }
-            if !measured.isEmpty {
-                Text(measured).font(Theme.serifItalic(13)).foregroundColor(Theme.ink2)
-            }
-            Text("Recorded audio is moved earlier by this amount so it lines up with the music. If vocals sound late, increase it.")
+            Text("Recorded audio is moved earlier by this amount so it lines up with the music. Measure once for each mic and headphone setup; each setup keeps its own value. If vocals still sound late, increase it.")
                 .font(Theme.serifItalic(13)).foregroundColor(Theme.ink2)
         }
     }
 
-    private func measure() {
-        let s = AVAudioSessionSnapshot.read()
-        let total = (s.input + s.output + s.buffer) * 1000
-        measured = String(format: "Input %.1f ms + output %.1f ms + buffer %.1f ms = %.1f ms. Applied as your offset.", s.input * 1000, s.output * 1000, s.buffer * 1000, total)
-        settings.latencyOverrideMs = total.rounded()
+    private func sourceLabel(_ source: AudioSessionManager.LatencySource, routeName: String) -> String {
+        switch source {
+        case .measured: return "(measured for \(routeName))"
+        case .setByHand: return "(set by hand for \(routeName))"
+        case .setByHandAllSetups: return "(set by hand)"
+        case .reported: return "(reported by iOS)"
+        }
+    }
+
+    /// The steppers store a hand-set value for the current setup.
+    private func adjust(to ms: Double) {
+        let sys = AudioSessionManager.shared
+        settings.setLatency(ms: ms, measured: false, route: sys.routeSignature, routeName: sys.routeDescription)
     }
 }
 
-import AVFoundation
+/// The round-trip latency test: plays clicks, listens for them and offers the measured value.
+struct MeasureLatencySheet: View {
+    @ObservedObject var session: ProjectSession
+    @EnvironmentObject var settings: AppSettings
+    @Environment(\.dismiss) var dismiss
+    @StateObject private var test = LatencyTest()
+    @State private var mode: LatencyTestMode = .speakerToMic
+    /// A problem found before the test could start (recording, microphone access).
+    @State private var message = ""
 
-struct AVAudioSessionSnapshot {
-    var input: Double
-    var output: Double
-    var buffer: Double
+    var body: some View {
+        VStack(spacing: 0) {
+            SheetHeader(title: "Measure latency") {
+                test.cancel()
+                dismiss()
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Songwriter plays 8 clicks and listens for them through your mic. The delay it hears is how far recordings get shifted so they sit exactly on the beat.")
+                        .font(Theme.serifItalic(15)).foregroundColor(Theme.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 12) {
+                        ForEach(LatencyTestMode.allCases) { m in modeCard(m) }
+                    }
+                    Text(mode.guidance)
+                        .font(Theme.ui(15)).foregroundColor(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if AudioSessionManager.shared.isBluetoothOutput {
+                        Label {
+                            Text("The sound is going to Bluetooth. Bluetooth adds a delay that changes from moment to moment, so the result may be unreliable. Wired headphones or your interface give a steady result.")
+                                .font(Theme.ui(15))
+                                .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle")
+                        }
+                        .foregroundColor(Theme.muteOn)
+                    }
+                    phaseView
+                    if !message.isEmpty {
+                        Text(message)
+                            .font(Theme.ui(15)).foregroundColor(Theme.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(20)
+            }
+        }
+        .background(Theme.paper)
+        .interactiveDismissDisabled(test.isRunning)
+        .onDisappear { test.cancel() }
+    }
 
-    static func read() -> AVAudioSessionSnapshot {
-        let s = AVAudioSession.sharedInstance()
-        return AVAudioSessionSnapshot(input: s.inputLatency, output: s.outputLatency, buffer: s.ioBufferDuration)
+    private func modeCard(_ m: LatencyTestMode) -> some View {
+        let selected = m == mode
+        return Button {
+            mode = m
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(m.title).font(Theme.uiSemibold(16)).foregroundColor(Theme.ink)
+                Text(m.subtitle).font(Theme.ui(14)).foregroundColor(Theme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 10).fill(selected ? Theme.armed : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? Theme.red : Theme.line, lineWidth: selected ? 2 : 1.2))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(test.isRunning)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var phaseView: some View {
+        switch test.phase {
+        case .idle:
+            startButton(title: "Start the 10-second test")
+        case .preparing, .running:
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Listening for the clicks. Keep the room quiet.")
+                    .font(Theme.uiMedium(16)).foregroundColor(Theme.ink)
+                ProgressView(value: test.progress).tint(Theme.red)
+                HStack(spacing: 8) {
+                    Text("Input").font(Theme.ui(14)).foregroundColor(Theme.ink2)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Theme.line)
+                            Capsule().fill(Theme.red)
+                                .frame(width: geo.size.width * CGFloat(min(1, max(0, test.level))))
+                        }
+                    }
+                    .frame(height: 6)
+                }
+                TextActionButton(title: "Cancel") { test.cancel() }
+            }
+        case .finished(let m):
+            resultCard(m)
+        case .failed(let text):
+            VStack(alignment: .leading, spacing: 10) {
+                Text(text)
+                    .font(Theme.ui(15)).foregroundColor(Theme.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                startButton(title: "Test again")
+            }
+        }
+    }
+
+    private func startButton(title: String) -> some View {
+        Button {
+            start()
+        } label: {
+            Text(title)
+                .font(Theme.uiSemibold(18))
+                .foregroundColor(Theme.onAccent)
+                .frame(maxWidth: .infinity, minHeight: 56)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.red))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
+    @ViewBuilder
+    private func resultCard(_ m: LatencyMeasurement) -> some View {
+        let r = m.result
+        VStack(alignment: .leading, spacing: 10) {
+            if r.isUsable, let med = r.medianMs {
+                Text("\(LatencyAnalysis.format(med)) ms")
+                    .font(Theme.condensedBold(56)).foregroundColor(Theme.ink).monospacedDigit()
+                Text(heardLine(r)).font(Theme.uiMedium(16)).foregroundColor(Theme.ink)
+                ClickBars(delays: r.delaysMs).frame(height: 44)
+                Text("iOS reported \(LatencyAnalysis.format(m.reportedMs)) ms for this setup. New recordings will move \(LatencyAnalysis.format(med)) ms earlier.")
+                    .font(Theme.ui(15)).foregroundColor(Theme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    TextActionButton(title: "Use \(LatencyAnalysis.format(med)) ms", prominent: true) { use(m, ms: med) }
+                    TextActionButton(title: "Test again") { start() }
+                }
+            } else {
+                Text("This result can't be used").font(Theme.serifMediumItalic(20)).foregroundColor(Theme.ink)
+                Text(r.failure?.message(interfaceLoop: m.mode == .interfaceLoop) ?? "No clicks were heard. Test again.")
+                    .font(Theme.ui(15)).foregroundColor(Theme.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                if r.heard > 0 {
+                    ClickBars(delays: r.delaysMs).frame(height: 44)
+                }
+                Text("\(r.heard) of \(r.total) clicks heard.").font(Theme.ui(15)).foregroundColor(Theme.ink2)
+                startButton(title: "Test again")
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
+    }
+
+    private func heardLine(_ r: LatencyAnalysis.Result) -> String {
+        let spread = r.spreadMs ?? 0
+        let steadiness = spread <= 1.0 ? "steady" : "spread \(LatencyAnalysis.format(spread)) ms"
+        return "\(r.heard) of \(r.total) clicks heard, \(steadiness)"
+    }
+
+    private func start() {
+        message = ""
+        if session.isRecording {
+            message = "Stop recording first, then measure latency."
+            return
+        }
+        switch AudioSessionManager.shared.micState {
+        case .denied:
+            message = "Microphone access is off. Open Settings, then Privacy & Security, then Microphone, and switch on Songwriter. Then test again."
+        case .undetermined:
+            AudioSessionManager.shared.requestMic { granted in
+                if granted {
+                    begin()
+                } else {
+                    message = "The test needs the microphone. Allow microphone access, then test again."
+                }
+            }
+        case .granted:
+            begin()
+        }
+    }
+
+    private func begin() {
+        if session.isRecording {
+            message = "Stop recording first, then measure latency."
+            return
+        }
+        // The test uses its own audio engine: stop the song first. Afterwards the app's engine is started
+        // again (and the armed input reconnected) the same way as after an interruption.
+        if session.isPlaying { session.stop() }
+        let s = session
+        test.onEnded = { s.interruptionEnded() }
+        test.start(mode: mode)
+    }
+
+    private func use(_ m: LatencyMeasurement, ms: Double) {
+        settings.setLatency(ms: ms, measured: true, route: m.routeSignature, routeName: m.routeName)
+        dismiss()
+    }
+}
+
+/// One small bar per click: taller means heard later. A missed click shows as a short grey stub.
+struct ClickBars: View {
+    var delays: [Double?]
+
+    var body: some View {
+        let heard = delays.compactMap { $0 }
+        let lo = (heard.min() ?? 0) - 0.5
+        let hi = (heard.max() ?? 0) + 0.5
+        return HStack(alignment: .bottom, spacing: 6) {
+            ForEach(Array(delays.enumerated()), id: \.offset) { item in
+                if let d = item.element {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Theme.red)
+                        .frame(width: 14, height: 12 + 32 * CGFloat((d - lo) / max(0.001, hi - lo)))
+                } else {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Theme.line)
+                        .frame(width: 14, height: 6)
+                }
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(heard.count) of \(delays.count) clicks heard")
     }
 }

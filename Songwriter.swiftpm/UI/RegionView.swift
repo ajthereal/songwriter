@@ -60,6 +60,7 @@ struct RegionView: View {
     }
 
     private var captionText: String {
+        if region.hasComp { return "\(region.name) \u{2022} Comp" }
         if region.kind == .audio, region.takes.count > 1, region.takes.indices.contains(region.activeTake) {
             return "\(region.name) \u{2022} \(region.takes[region.activeTake].name)"
         }
@@ -210,11 +211,22 @@ struct AudioRegionWave: View {
         WaveformShape(region: region, ppb: ppb, spb: spb, peaks: peaks, color: color, width: width)
     }
 
-    private var peaks: [Float]? {
-        guard let take = region.activeTakeValue else { return nil }
+    /// One source per comp part (one covering the region when there is no comp), each with its take's peaks.
+    private var peaks: [WaveSource] {
         _ = waves.version
-        return waves.peaks(dir: dir, fileName: take.fileName)
+        return region.playbackPieces().map { p in
+            WaveSource(start: p.start, end: p.end, base: p.take.offset + region.audioOffset,
+                       peaks: waves.peaks(dir: dir, fileName: p.take.fileName))
+        }
     }
+}
+
+/// The stretch of an audio region (beats from its start) drawn from one take; `base` is the file second at the region start.
+struct WaveSource {
+    var start: Double
+    var end: Double
+    var base: Double
+    var peaks: [Float]?
 }
 
 /// Waveform drawn from cached peaks.
@@ -222,19 +234,17 @@ struct WaveformShape: View {
     var region: Region
     var ppb: CGFloat
     var spb: Double
-    var peaks: [Float]?
+    var peaks: [WaveSource]
     var color: Color
     var width: CGFloat
 
     var body: some View {
-        let peaks = self.peaks
-        let take = region.activeTakeValue
-        let base = (take?.offset ?? 0) + region.audioOffset
+        let sources = self.peaks
         let ppb = max(self.ppb, 0.0001)
         let spb = self.spb
         let color = self.color
         return TiledCanvas(width: width) { ctx, size, range in
-            guard let peaks = peaks, !peaks.isEmpty, take != nil else {
+            guard sources.contains(where: { !($0.peaks?.isEmpty ?? true) }) else {
                 var mid = Path()
                 mid.move(to: CGPoint(x: range.lowerBound, y: size.height / 2))
                 mid.addLine(to: CGPoint(x: range.upperBound, y: size.height / 2))
@@ -246,8 +256,16 @@ struct WaveformShape: View {
             let step: CGFloat = 2
             var x = floor(range.lowerBound / step) * step
             var path = Path()
+            var si = 0
             while x < min(range.upperBound, size.width) {
-                let t0 = base + Double(x / ppb) * spb
+                let beat = Double(x / ppb)
+                while si + 1 < sources.count && beat >= sources[si].end { si += 1 }
+                guard si < sources.count, let peaks = sources[si].peaks, !peaks.isEmpty else {
+                    x += step
+                    continue
+                }
+                let base = sources[si].base
+                let t0 = base + beat * spb
                 let t1 = base + Double((x + step) / ppb) * spb
                 let i0 = max(0, Int(t0 / bucket))
                 let i1 = min(peaks.count - 1, max(i0, Int(t1 / bucket)))

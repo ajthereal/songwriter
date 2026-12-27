@@ -106,10 +106,46 @@ final class AudioSessionManager: NSObject {
     /// Number of input channels of the current route (for example 2 on a two-input interface).
     var inputChannelCount: Int { max(0, AVAudioSession.sharedInstance().inputNumberOfChannels) }
 
-    /// The latency used to shift recordings, honouring the user's override.
+    /// Identifies the current audio setup (each output and input port: type and unique ID), so a latency
+    /// measured for one mic and headphone combination is not used for another.
+    var routeSignature: String {
+        let route = AVAudioSession.sharedInstance().currentRoute
+        func describe(_ ports: [AVAudioSessionPortDescription]) -> String {
+            ports.map { "\($0.portType.rawValue):\($0.uid)" }.joined(separator: ",")
+        }
+        return "out=" + describe(route.outputs) + "|in=" + describe(route.inputs)
+    }
+
+    /// Readable name of the current setup, for example "iPad Microphone and Headphones".
+    var routeDescription: String { "\(inputName) and \(outputName)" }
+
+    enum LatencySource {
+        /// Measured with the round-trip test for this setup.
+        case measured
+        /// Adjusted by hand for this setup.
+        case setByHand
+        /// The older single value set by hand for every setup.
+        case setByHandAllSetups
+        /// inputLatency + outputLatency + IO buffer as iOS reports them.
+        case reported
+    }
+
+    /// The latency used to shift recordings, and where it comes from. Main thread (reads AppSettings).
+    /// Order: the value saved for this setup, then the older all-setups value, then what iOS reports.
+    func latencyChoice(overrideMs: Double?) -> (seconds: Double, source: LatencySource) {
+        if let saved = AppSettings.shared.routeLatency[routeSignature] {
+            let source: LatencySource = saved.measured ? .measured : .setByHand
+            return (seconds: max(0, saved.ms / 1000.0), source: source)
+        }
+        if let ms = overrideMs { return (seconds: max(0, ms / 1000.0), source: LatencySource.setByHandAllSetups) }
+        return (seconds: reportedLatency, source: LatencySource.reported)
+    }
+
+    /// The latency (seconds) used to shift recordings: the round trip from the host time a sound is
+    /// scheduled at to the input time stamp at which it comes back (see LatencyTest for the reasoning).
+    /// `overrideMs` is the older all-setups value; a value saved for the current setup wins over it.
     func effectiveLatency(overrideMs: Double?) -> Double {
-        if let ms = overrideMs { return max(0, ms / 1000.0) }
-        return reportedLatency
+        latencyChoice(overrideMs: overrideMs).seconds
     }
 
     // MARK: Microphone permission

@@ -18,19 +18,42 @@ struct TracksScreen: View {
     @State var tracker = ScrollTracker()
     private let followTimer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
 
+    /// The editor height chosen with the drag bar (kept between launches); clamped to the screen when shown.
+    @AppStorage("editorHeight") var storedEditorHeight: Double = EditorSizing.defaultHeight
+    /// The height while the drag bar is being dragged (saved when the drag ends).
+    @State var liveEditorHeight: Double?
+
     var leftWidth: CGFloat { hSize == .compact ? 176 : 230 }
 
+    /// Height of the bars between the tracks and the editor that never resize (tools bar 48, chord pad 56, keyboard 130).
+    private var fixedBarsHeight: Double {
+        48 + (session.showChordPad ? 56 : 0) + (session.showKeyboard ? 130 : 0)
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            timeline
-            ToolsBar(session: session)
-            if session.showChordPad {
-                ChordPadView(session: session)
+        GeometryReader { geo in
+            let available = Double(geo.size.height)
+            let limits = EditorSizing.limits(available: available, fixed: fixedBarsHeight)
+            let editorHeight = EditorSizing.clamp(liveEditorHeight ?? storedEditorHeight, limits)
+            VStack(spacing: 0) {
+                timeline
+                ToolsBar(session: session)
+                if session.showChordPad {
+                    ChordPadView(session: session)
+                }
+                if session.showKeyboard {
+                    KeyboardView(session: session)
+                }
+                if session.editorOpen {
+                    EditorDragBar(height: editorHeight, limits: limits, available: available,
+                                  onDrag: { liveEditorHeight = $0 },
+                                  onCommit: { h in
+                                      liveEditorHeight = nil
+                                      storedEditorHeight = h
+                                  })
+                }
+                EditorView(session: session, height: CGFloat(editorHeight))
             }
-            if session.showKeyboard {
-                KeyboardView(session: session)
-            }
-            EditorView(session: session)
         }
     }
 
@@ -224,5 +247,84 @@ struct PencilTip: Shape {
         p.addLine(to: CGPoint(x: rect.minX, y: rect.midY))
         p.closeSubpath()
         return p
+    }
+}
+
+/// The bar above the editor: drag it to resize the editor, double-tap it to switch between small and half screen.
+struct EditorDragBar: View {
+    var height: Double
+    var limits: ClosedRange<Double>
+    var available: Double
+    /// Called with the live height while dragging.
+    var onDrag: (Double) -> Void
+    /// Called with the height to keep (drag end, double-tap, VoiceOver).
+    var onCommit: (Double) -> Void
+
+    @State var dragBase: Double?
+    /// True while a drag is active; reset by SwiftUI when the gesture ends or is interrupted.
+    @GestureState var dragging = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Spacer(minLength: 0)
+            Capsule()
+                .fill(Theme.ink2.opacity(0.55))
+                .frame(width: 36, height: 5)
+            Text("Drag to resize \u{00B7} double-tap to switch between small and half screen")
+                .font(Theme.serifItalic(12))
+                .foregroundColor(Theme.ink2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .frame(height: CGFloat(EditorSizing.dragBarHeight))
+        .background(Theme.panel)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
+        .contentShape(Rectangle())
+        .gesture(dragGesture)
+        .onTapGesture(count: 2) { onCommit(toggledHeight) }
+        .onChange(of: dragging) { _, active in
+            // A drag that ended without onEnded keeps the height it reached.
+            if !active && dragBase != nil {
+                dragBase = nil
+                onCommit(height)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Editor height")
+        .accessibilityValue("\(Int(height.rounded())) points")
+        .accessibilityHint("Swipe up or down to make the editor taller or smaller.")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                onCommit(EditorSizing.adjusted(height, increment: true, limits: limits))
+            case .decrement:
+                onCommit(EditorSizing.adjusted(height, increment: false, limits: limits))
+            default:
+                break
+            }
+        }
+        .accessibilityAction(named: "Switch between small and half screen") { onCommit(toggledHeight) }
+    }
+
+    private var toggledHeight: Double {
+        EditorSizing.toggled(current: height, available: available, limits: limits)
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .updating($dragging) { _, state, _ in state = true }
+            .onChanged { value in
+                if dragBase == nil { dragBase = height }
+                let base = dragBase ?? height
+                onDrag(EditorSizing.clamp(base - Double(value.translation.height), limits))
+            }
+            .onEnded { value in
+                let base = dragBase ?? height
+                dragBase = nil
+                onCommit(EditorSizing.clamp(base - Double(value.translation.height), limits))
+            }
     }
 }

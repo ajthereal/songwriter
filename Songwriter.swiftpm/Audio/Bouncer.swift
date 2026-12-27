@@ -191,6 +191,9 @@ enum Bouncer {
 
         // Audio tracks: schedule each region straight from its file (no full-length buffers).
         var players: [AVAudioPlayerNode] = []
+        // A comp reads the same take files many times: open each file once.
+        var files: [String: AVAudioFile] = [:]
+        var failed = Set<String>()
         for t in song.tracks where t.kind == .audio && (trackID == nil || t.id == trackID) {
             guard AudioGraph.isAudible(t, in: song), let player = graph.player(for: t.id) else { continue }
             let regions = t.regions
@@ -198,44 +201,57 @@ enum Bouncer {
                 .sorted { $0.startBeat < $1.startBeat }
             var scheduled = false
             for (ri, r) in regions.enumerated() {
-                guard let take = r.activeTakeValue else { continue }
-                let url = audioDir.appendingPathComponent(take.fileName)
-                let file: AVAudioFile
-                do {
-                    file = try AVAudioFile(forReading: url)
-                } catch {
-                    ErrorCenter.post("The take \(take.fileName) could not be read, so it is missing from the bounce. \(ErrorCenter.describe(error))")
-                    continue
-                }
-                let fmt = file.processingFormat
-                if fmt.channelCount != 1 || abs(fmt.sampleRate - sr) > 0.5 {
-                    ErrorCenter.post("The take \(take.fileName) has an unsupported audio format and is missing from the bounce.")
-                    continue
-                }
-                var placeAt = Int((r.startBeat * spb * sr).rounded())
-                var endAt = Int(((r.startBeat + r.lengthBeats) * spb * sr).rounded())
                 // Where regions overlap on one track, the later region takes over (a player plays one thing at a time).
+                var regionEnd = Int(((r.startBeat + r.lengthBeats) * spb * sr).rounded())
                 if ri + 1 < regions.count {
-                    endAt = min(endAt, Int((regions[ri + 1].startBeat * spb * sr).rounded()))
+                    regionEnd = min(regionEnd, Int((regions[ri + 1].startBeat * spb * sr).rounded()))
                 }
-                endAt = min(endAt, totalFrames)
-                var readStart = Int(((take.offset + r.audioOffset) * fmt.sampleRate).rounded())
-                if readStart < 0 {
-                    // The take starts later than the region: delay the start.
-                    placeAt -= readStart
-                    readStart = 0
+                regionEnd = min(regionEnd, totalFrames)
+                // Each part of the comp is read from its own take (one part covering the region when there is no comp).
+                for piece in r.playbackPieces() {
+                    let take = piece.take
+                    let file: AVAudioFile
+                    if let cached = files[take.fileName] {
+                        file = cached
+                    } else {
+                        let url = audioDir.appendingPathComponent(take.fileName)
+                        do {
+                            file = try AVAudioFile(forReading: url)
+                        } catch {
+                            if failed.insert(take.fileName).inserted {
+                                ErrorCenter.post("The take \(take.fileName) could not be read, so it is missing from the bounce. \(ErrorCenter.describe(error))")
+                            }
+                            continue
+                        }
+                        files[take.fileName] = file
+                    }
+                    let fmt = file.processingFormat
+                    if fmt.channelCount != 1 || abs(fmt.sampleRate - sr) > 0.5 {
+                        if failed.insert(take.fileName).inserted {
+                            ErrorCenter.post("The take \(take.fileName) has an unsupported audio format and is missing from the bounce.")
+                        }
+                        continue
+                    }
+                    var placeAt = Int(((r.startBeat + piece.start) * spb * sr).rounded())
+                    let endAt = min(regionEnd, Int(((r.startBeat + piece.end) * spb * sr).rounded()))
+                    var readStart = Int((r.fileSeconds(take: take, atRegionBeat: piece.start, secondsPerBeat: spb) * fmt.sampleRate).rounded())
+                    if readStart < 0 {
+                        // The take starts later than the region: delay the start.
+                        placeAt -= readStart
+                        readStart = 0
+                    }
+                    if placeAt < 0 {
+                        readStart -= placeAt
+                        placeAt = 0
+                    }
+                    let count = min(endAt - placeAt, Int(file.length) - readStart)
+                    if count <= 0 { continue }
+                    player.scheduleSegment(file, startingFrame: AVAudioFramePosition(readStart),
+                                           frameCount: AVAudioFrameCount(count),
+                                           at: AVAudioTime(sampleTime: AVAudioFramePosition(placeAt), atRate: sr),
+                                           completionHandler: nil)
+                    scheduled = true
                 }
-                if placeAt < 0 {
-                    readStart -= placeAt
-                    placeAt = 0
-                }
-                let count = min(endAt - placeAt, Int(file.length) - readStart)
-                if count <= 0 { continue }
-                player.scheduleSegment(file, startingFrame: AVAudioFramePosition(readStart),
-                                       frameCount: AVAudioFrameCount(count),
-                                       at: AVAudioTime(sampleTime: AVAudioFramePosition(placeAt), atRate: sr),
-                                       completionHandler: nil)
-                scheduled = true
             }
             if scheduled { players.append(player) }
         }
