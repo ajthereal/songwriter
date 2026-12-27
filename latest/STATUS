@@ -1,5 +1,2 @@
-FAIL
-build=FAIL tests=PASS branch=claude/project-thread-b32nvo
-BUILD Songwriter.swiftpm/App/ProjectSession.swift:43:15: error: cannot find 'transport' in scope
-BUILD Songwriter.swiftpm/App/ProjectSession.swift:44:18: error: cannot find 'transport' in scope
-BUILD Songwriter.swiftpm/App/ProjectSession.swift:44:53: error: cannot find 'transport' in scope
+PASS
+build=PASS tests=PASS branch=claude/project-thread-b32nvo
